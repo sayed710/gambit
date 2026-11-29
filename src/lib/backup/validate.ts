@@ -318,6 +318,92 @@ const validatePractice: SectionValidator = (v) => {
   });
 };
 
+/** the lab's critical classifications only (CRITICAL_CLASSES) */
+const LAB_CLASSES = new Set(['inaccuracy', 'mistake', 'miss', 'blunder']);
+const RECOGNIZED_LAB_OUTCOMES = new Set(['clean', 'after-wrong', 'assisted']);
+
+const validateMistakeLab: SectionValidator = (v) => {
+  if (!isPlainObject(v)) fail('mistakeLab', 'not an object');
+  if (v.version !== 1) fail('mistakeLab', `unsupported lab schema version ${String(v.version)}`);
+  // the generation must be a finite NON-NEGATIVE INTEGER: a fractional gen
+  // would poison the write path's concurrency comparison forever (every
+  // later save would fail against it)
+  if (v.gen !== undefined && (!isNum(v.gen) || !Number.isInteger(v.gen) || (v.gen as number) < 0)) {
+    fail('mistakeLab', 'malformed generation counter');
+  }
+  if (!Array.isArray(v.exercises)) fail('mistakeLab', 'exercises is not a list');
+  const exerciseIds = new Set<string>();
+  (v.exercises as unknown[]).forEach((ex, i) => {
+    if (!isPlainObject(ex)) fail('mistakeLab', `exercise #${i} is not an object`);
+    if (!isId(ex.id) || !isId(ex.gameId)) fail('mistakeLab', `exercise #${i}: bad id`);
+    if (exerciseIds.has(String(ex.id))) fail('mistakeLab', `duplicate exercise id ${String(ex.id)}`);
+    exerciseIds.add(String(ex.id));
+    if (ex.side !== 'w' && ex.side !== 'b') fail('mistakeLab', `exercise ${String(ex.id)}: bad side`);
+    if (!legalFen(ex.fenBefore)) fail('mistakeLab', `exercise ${String(ex.id)}: illegal FEN`);
+    if (typeof ex.playedSan !== 'string' || ex.playedSan.length === 0) fail('mistakeLab', `exercise ${String(ex.id)}: bad playedSan`);
+    if (typeof ex.bestSan !== 'string' || ex.bestSan.length === 0) fail('mistakeLab', `exercise ${String(ex.id)}: bad bestSan`);
+    if (!isNum(ex.cpl) || (ex.cpl as number) < 0) fail('mistakeLab', `exercise ${String(ex.id)}: bad cpl`);
+    if (!LAB_CLASSES.has(String(ex.classification))) fail('mistakeLab', `exercise ${String(ex.id)}: unknown classification`);
+    // chess-aware + canonical + TURN-MATCHING: the full contract the loader
+    // enforces — an exercise whose side disagrees with the position's turn
+    // would be discarded at load (a drill that silently disappears)
+    // (the chess work stays INSIDE the try; the fail() must be OUTSIDE it —
+    // fail() itself throws and its own catch would swallow the reason)
+    let answerOk = false;
+    try {
+      const g = new Chess(String(ex.fenBefore));
+      answerOk = g.turn() === ex.side;
+      if (answerOk) {
+        const mv = g.move(String(ex.bestSan));
+        answerOk = !!mv && mv.san === ex.bestSan;
+      }
+    } catch {
+      answerOk = false;
+    }
+    if (!answerOk) fail('mistakeLab', `exercise ${String(ex.id)}: unplayable, noncanonical or turn-mismatched answer`);
+    if (ex.sr !== undefined && (!isPlainObject(ex.sr) || !isNum((ex.sr as Record<string, unknown>).due))) {
+      fail('mistakeLab', `exercise ${String(ex.id)}: malformed SR record`);
+    }
+  });
+  if (v.session !== undefined && v.session !== null) {
+    if (!isPlainObject(v.session)) fail('mistakeLab', 'session is not an object');
+    if (!Array.isArray(v.session.queue)) fail('mistakeLab', 'session queue is not a list');
+    // the session must reference EXERCISES THIS BACKUP CARRIES: a queue
+    // pointing at missing ids would be discarded at load — a "resumable"
+    // session that silently vanishes
+    (v.session.queue as unknown[]).forEach((id, i) => {
+      if (typeof id !== 'string') fail('mistakeLab', `session queue #${i} is not an id`);
+      if (!exerciseIds.has(id)) fail('mistakeLab', `session queue references missing exercise ${id}`);
+    });
+    if (v.session.index !== undefined && (!isNum(v.session.index) || !Number.isInteger(v.session.index) || (v.session.index as number) < 0)) {
+      fail('mistakeLab', 'session index is not a non-negative integer');
+    }
+    if (v.session.results !== undefined && !Array.isArray(v.session.results)) fail('mistakeLab', 'session results is not a list');
+    if (Array.isArray(v.session.results)) {
+      const queue = (v.session.queue as unknown[]).filter((x): x is string => typeof x === 'string');
+      const index = isNum(v.session.index) ? (v.session.index as number) : 0;
+      // results may only claim exercises the cursor has ALREADY passed —
+      // the resolved-prefix rule session sanitation enforces on load
+      const resolvedIds = new Set(queue.slice(0, Math.min(index, queue.length)));
+      (v.session.results as unknown[]).forEach((r, i) => {
+        if (!isPlainObject(r) || typeof r.id !== 'string') fail('mistakeLab', `session result #${i} is malformed`);
+        if (!resolvedIds.has(String(r.id))) fail('mistakeLab', `session result #${i} names an exercise outside the resolved prefix`);
+        if (!RECOGNIZED_LAB_OUTCOMES.has(String((r as Record<string, unknown>).outcome))) fail('mistakeLab', `session result #${i}: unknown outcome`);
+      });
+    }
+    if (v.session.flags !== undefined && !isPlainObject(v.session.flags)) fail('mistakeLab', 'session flags is not a map');
+    if (isPlainObject(v.session.flags)) {
+      const queueIds = new Set((v.session.queue as unknown[]).filter((x): x is string => typeof x === 'string'));
+      for (const [id, f] of Object.entries(v.session.flags)) {
+        if (!queueIds.has(id)) fail('mistakeLab', `session flags reference missing exercise ${id}`);
+        if (!isPlainObject(f) || typeof (f as Record<string, unknown>).assisted !== 'boolean' || typeof (f as Record<string, unknown>).firstTry !== 'boolean') {
+          fail('mistakeLab', `session flags for ${id} are malformed`);
+        }
+      }
+    }
+  }
+};
+
 const validateLibrary: SectionValidator = (v) => {
   if (!isPlainObject(v)) fail('library', 'not an object');
   if (v.tags !== undefined && !isPlainObject(v.tags)) fail('library', 'tags is not a map');
@@ -390,6 +476,7 @@ const SECTION_VALIDATORS: Partial<Record<string, SectionValidator>> = {
   training: validateTraining,
   practice: validatePractice,
   library: validateLibrary,
+  mistakeLab: validateMistakeLab,
   reviews: validateReviews,
   activeGame: validateActiveGame,
   lastConfig: validateLastConfig,

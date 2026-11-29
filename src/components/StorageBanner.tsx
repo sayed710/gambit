@@ -16,6 +16,7 @@ const KIND_TITLE: Record<string, string> = {
   unavailable: 'Browser storage unavailable',
   mismatch: 'Storage is unreliable',
   serialize: 'Could not encode data',
+  lock: 'Change not applied — safe concurrent editing unavailable',
 };
 
 export default function StorageBanner() {
@@ -95,8 +96,14 @@ export default function StorageBanner() {
             <p className="small" style={{ margin: '0.25rem 0 0' }}>
               {failures[0].detail}{' '}
               {quota
-                ? 'Your games in progress stay on screen, but they will be lost on reload until space is freed.'
-                : 'Changes stay on screen for now but will be lost on reload.'}{' '}
+                ? // any REAL storage failure outranks the lock notice: the
+                  // reload-loss warning must survive a coexisting lock entry
+                  'Your games in progress stay on screen, but they will be lost on reload until space is freed.'
+                : failures.every((f) => f.kind === 'lock')
+                  ? // lock-ONLY: the change never ran — NOTHING was lost and
+                    // the stored data is exactly as it was
+                    'Your saved data is unchanged. Read-only pages and backup export keep working; use a current browser to make lab changes.'
+                  : 'Changes stay on screen for now but will be lost on reload.'}{' '}
               Profile &amp; Library may show unsaved in-memory games — those disappear on reload unless saving succeeds.{' '}
               <strong>Backup export reads durable storage only</strong> — use the Emergency export above for flagged games.
             </p>

@@ -18,6 +18,7 @@ import {
   type SectionName,
 } from './format';
 import type { ParsedBackup } from './validate';
+import { withLabLock } from '../mistakeLab';
 
 type StorageMap = Record<string, string | null>;
 
@@ -87,7 +88,7 @@ export function verifySnapshotRestored(snap: StorageMap): RollbackReport {
   return { ok: failed.size === 0, failedKeys: [...failed] };
 }
 
-export function rollbackToDetailed(snap: StorageMap): RollbackReport {
+function rollbackToDetailedUnlocked(snap: StorageMap): RollbackReport {
   const failed = new Set<string>();
   // 1) remove allowlisted keys that did not exist before the restore
   const wanted = new Set(Object.keys(snap));
@@ -116,9 +117,7 @@ export function rollbackToDetailed(snap: StorageMap): RollbackReport {
   return { ok: failed.size === 0, failedKeys: [...failed] };
 }
 
-export function rollbackTo(snap: StorageMap): void {
-  rollbackToDetailed(snap);
-}
+
 
 /** All allowlisted keys that exist right now (reviews included). */
 function currentAllowlistedKeys(): string[] {
@@ -130,6 +129,67 @@ function currentAllowlistedKeys(): string[] {
   return out;
 }
 
+/** Every restore/rollback/recovery path takes the SAME lab lock as the
+    app's lab mutations: a restore's wholesale lab write and a concurrent
+    tab's training mutation are SERIALIZED, never interleaved. */
+export async function restoreReplace(parsed: ParsedBackup): Promise<RestoreResult> {
+  return withLabLock(() => Promise.resolve(restoreReplaceUnlocked(parsed)));
+}
+
+export async function restoreMerge(parsed: ParsedBackup): Promise<RestoreResult> {
+  return withLabLock(() => Promise.resolve(restoreMergeUnlocked(parsed)));
+}
+
+export async function rollbackToDetailed(snap: StorageMap): Promise<RollbackReport> {
+  return withLabLock(() => Promise.resolve(rollbackToDetailedUnlocked(snap)));
+}
+
+export async function rollbackTo(snap: StorageMap): Promise<void> {
+  await rollbackToDetailed(snap);
+}
+
+export interface RecoveryOutcome {
+  ok: boolean;
+  failedKeys: string[];
+  /** the post-rollback read-back proof passed */
+  verified: boolean;
+  /** the durable marker was discarded (only after verified success) */
+  discarded: boolean;
+  /** the marker was already spent/removed — e.g. the user chose
+      "Keep current data" while this recovery waited for the lock */
+  superseded: boolean;
+}
+
+/** THE one coordinated recovery operation: rollback, read-back
+    verification and snapshot disposal happen as a unit INSIDE the lab
+    lock. The marker is re-checked first — if the user chose "Keep current
+    data" while this recovery was queued, the choice WINS and nothing is
+    restored. An incomplete rollback keeps the snapshot for a retry. */
+export async function recoverFromSnapshot(rec: RecoverySnapshot): Promise<RecoveryOutcome> {
+  return withLabLock(async () => {
+    const live = loadRecoverySnapshot();
+    if (!live || live.savedAt !== rec.savedAt) {
+      return { ok: false, failedKeys: [], verified: false, discarded: false, superseded: true };
+    }
+    const report = rollbackToDetailedUnlocked(rec.data);
+    const verification = verifySnapshotRestored(rec.data);
+    const ok = report.ok && verification.ok;
+    if (ok) discardRecoverySnapshot(); // verified success — the marker is spent
+    return {
+      ok,
+      failedKeys: [...new Set([...report.failedKeys, ...verification.failedKeys])],
+      verified: verification.ok,
+      discarded: ok,
+      superseded: false,
+    };
+  });
+}
+
+export async function applyRecoverySnapshot(rec: RecoverySnapshot): Promise<RollbackReport> {
+  return rollbackToDetailed(rec.data);
+}
+
+
 export function isAllowlistedKey(key: string): boolean {
   return (
     Object.values(SECTION_KEYS).includes(key as never) ||
@@ -140,6 +200,40 @@ export function isAllowlistedKey(key: string): boolean {
 
 function writeJsonChecked(key: string, value: unknown): void {
   checkedWrite(key, JSON.stringify(value));
+}
+
+/** Write the Mistake Lab section with a MONOTONIC generation counter. The
+    lab's gen guards against stale-tab overwrites; restoring a verbatim
+    LOWER gen would let a stale tab's next write slip past that check and
+    resurrect pre-restore data — so the restored payload always carries a
+    gen past whatever was on disk (or in the backup) right before. Returns
+    the payload actually written (post-restore verification compares this). */
+function writeLabSection(value: unknown): unknown {
+  const key = keyFor('mistakeLab')!;
+  if (!isObj(value)) {
+    writeJsonChecked(key, value);
+    return value;
+  }
+  let diskGen = 0;
+  try {
+    const cur = localStorage.getItem(key);
+    if (cur !== null) {
+      const parsed = JSON.parse(cur) as { gen?: unknown } | null;
+      // ONLY a well-formed integer counts as a generation: a fractional or
+      // malformed value would poison the monotonic bump (and every later
+      // concurrency comparison) — such a disk state reads as zero
+      if (parsed && typeof parsed === 'object' && typeof parsed.gen === 'number' && Number.isInteger(parsed.gen) && parsed.gen >= 0) {
+        diskGen = parsed.gen;
+      }
+    }
+  } catch {
+    // unreadable current value — the incoming gen still bounds the write
+  }
+  const incomingRaw = (value as Record<string, unknown>).gen;
+  const incomingGen = typeof incomingRaw === 'number' && Number.isInteger(incomingRaw) && incomingRaw >= 0 ? incomingRaw : 0;
+  const written = { ...(value as Record<string, unknown>), gen: Math.max(diskGen, incomingGen) + 1 };
+  writeJsonChecked(key, written);
+  return written;
 }
 
 /** All allowlisted keys that exist right now. */
@@ -196,9 +290,7 @@ export function loadRecoverySnapshot(): RecoverySnapshot | null {
 }
 
 /** Put the interrupted restore's pre-restore state back (user action). */
-export function applyRecoverySnapshot(rec: RecoverySnapshot): RollbackReport {
-  return rollbackToDetailed(rec.data);
-}
+
 
 export interface RestoreResult {
   mode: 'replace' | 'merge';
@@ -225,13 +317,14 @@ function assertNoPendingRecovery(): void {
   if (loadRecoverySnapshot() !== null) throw new RecoveryPendingError();
 }
 
-export function restoreReplace(parsed: ParsedBackup): RestoreResult {
+function restoreReplaceUnlocked(parsed: ParsedBackup): RestoreResult {
   assertNoPendingRecovery();
   const snap = snapshotAll();
   persistRecoverySnapshot(snap, 'replace'); // durable BEFORE any mutation
   try {
     const applied: string[] = [];
     const removed: string[] = [];
+    let labWritten: unknown; // the lab is written with a bumped gen — verification compares THIS
     for (const name of ALL_SECTIONS) {
       const value = (parsed.envelope.sections as Record<string, unknown>)[name];
       if (name === 'reviews') {
@@ -258,15 +351,19 @@ export function restoreReplace(parsed: ParsedBackup): RestoreResult {
         }
         continue;
       }
-      writeJsonChecked(key, value);
+      if (name === 'mistakeLab') {
+        labWritten = writeLabSection(value);
+      } else {
+        writeJsonChecked(key, value);
+      }
       applied.push(name);
     }
-    verifyAgainst(parsed.envelope);
+    verifyAgainst(parsed.envelope, { mistakeLab: labWritten });
     discardRecoverySnapshot(); // verified success — no recovery needed
     return summarize('replace', applied, removed);
   } catch (e) {
     if (e instanceof RecoveryPendingError) throw e;
-    const report = rollbackToDetailed(snap);
+    const report = rollbackToDetailedUnlocked(snap);
     if (report.ok) {
       // rollback fully verified by read-back — the durable snapshot is
       // no longer needed and is discarded
@@ -282,10 +379,12 @@ export function restoreReplace(parsed: ParsedBackup): RestoreResult {
   }
 }
 
-/** post-restore verification: every section read back deep-equal. */
-function verifyAgainst(envelope: BackupEnvelope): void {
+/** post-restore verification: every section read back deep-equal.
+    `written` overrides the envelope value for sections whose durable form
+    legitimately differs from the file (the lab's bumped generation). */
+function verifyAgainst(envelope: BackupEnvelope, written: Record<string, unknown> = {}): void {
   for (const name of ALL_SECTIONS) {
-    const value = (envelope.sections as Record<string, unknown>)[name];
+    const value = name in written ? written[name] : (envelope.sections as Record<string, unknown>)[name];
     if (value === undefined) continue;
     if (name === 'reviews') {
       for (const [id, rep] of Object.entries((value as Record<string, unknown>) ?? {})) {
@@ -318,6 +417,7 @@ function summarize(mode: 'replace' | 'merge', applied: string[], removed: string
 /* ---------------------------------- merge ---------------------------------- */
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
 function readSection(name: SectionName): unknown {
   const key = keyFor(name);
@@ -350,9 +450,12 @@ function trainingIsInitial(t: unknown): boolean {
  *   still initial (fresh install), in which case the backup seeds it.
  *   SR schedules and motif contributions are never summed (double count).
  * - reviews: fill only game ids with no cached report yet.
+ * - mistakeLab: union by exercise id, existing-wins (SR histories are never
+ *   summed or overwritten); the resumable session is device-local — the
+ *   current one wins, an incoming one only seeds an empty lab.
  * - settings / activeGame / lastConfig: existing kept.
  */
-export function restoreMerge(parsed: ParsedBackup): RestoreResult {
+function restoreMergeUnlocked(parsed: ParsedBackup): RestoreResult {
   assertNoPendingRecovery();
   const snap = snapshotAll();
   persistRecoverySnapshot(snap, 'merge'); // durable BEFORE any mutation
@@ -427,11 +530,54 @@ export function restoreMerge(parsed: ParsedBackup): RestoreResult {
       if (wrote) applied.push('reviews');
     }
 
+    const incLab = incoming.mistakeLab;
+    if (isObj(incLab)) {
+      const cur = readSection('mistakeLab');
+      if (!isObj(cur)) {
+        // nothing local — the backup's lab seeds this device (cross-device
+        // recovery of exercises, SR schedules and a resumable session)
+        writeLabSection(incLab);
+        applied.push('mistakeLab');
+      } else {
+        // union by exercise id, EXISTING-WINS: the same (game,ply) on two
+        // devices is one training history — SR records are never summed or
+        // overwritten (the documented training-domain philosophy). The
+        // resumable session is device-local state: the current one wins;
+        // an incoming session only seeds a device that has none.
+        const curEx = Array.isArray(cur.exercises) ? (cur.exercises as unknown[]) : [];
+        const incEx = Array.isArray(incLab.exercises) ? (incLab.exercises as unknown[]) : [];
+        const curIds = new Set(curEx.filter(isObj).map((x) => String((x as { id?: unknown }).id ?? '')).filter(Boolean));
+        // existing-wins against the DEVICE — and each accepted incoming id
+        // joins the seen set, so duplicates WITHIN the backup itself are
+        // appended once, never twice
+        const seen = new Set(curIds);
+        const additions: unknown[] = [];
+        for (const x of incEx) {
+          const id = isObj(x) ? String((x as { id?: unknown }).id ?? '') : '';
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          additions.push(x);
+        }
+        const curSession = isObj(cur.session) ? cur.session : null;
+        const incSession = isObj(incLab.session) ? incLab.session : null;
+        const lastHarvest = Math.max(isNum(cur.lastHarvestAt) ? (cur.lastHarvestAt as number) : 0, isNum(incLab.lastHarvestAt) ? (incLab.lastHarvestAt as number) : 0);
+        if (additions.length > 0 || (!curSession && incSession)) {
+          writeLabSection({
+            ...cur,
+            exercises: additions.length > 0 ? [...curEx, ...additions] : curEx,
+            session: curSession ?? incSession ?? undefined,
+            lastHarvestAt: lastHarvest > 0 ? lastHarvest : undefined,
+          });
+          applied.push('mistakeLab');
+        }
+      }
+    }
+
     discardRecoverySnapshot(); // verified success — no recovery needed
     return summarize('merge', applied, []);
   } catch (e) {
     if (e instanceof RecoveryPendingError) throw e;
-    const report = rollbackToDetailed(snap);
+    const report = rollbackToDetailedUnlocked(snap);
     if (report.ok) {
       discardRecoverySnapshot();
       if (e instanceof RestoreError) throw e;
