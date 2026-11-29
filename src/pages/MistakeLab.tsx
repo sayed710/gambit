@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Chess, type Square } from 'chess.js';
 import { usePageTitle } from '../hooks/usePageTitle';
@@ -15,12 +15,13 @@ import {
   dueExercises,
   gradeLabMove,
   harvestAll,
+  hintFor,
   labStats,
   loadLab,
   markFlags,
   MASTERED_INTERVAL_DAYS,
+  mutateLab,
   promotionPieceFor,
-  saveLab,
   startSession,
   type LabExercise,
   type LabOutcome,
@@ -41,17 +42,21 @@ function OutcomeChip({ outcome }: { outcome: LabOutcome }) {
   return <span className="conn-pill conn-live">{label}</span>;
 }
 
-/** One lab exercise on the board: find the engine's best move. */
+/** One lab exercise on the board: find the engine's best move. The
+    persisted outcome + cursor advance happen ATOMICALLY on the correct
+    move (one durable write); the RESOLVED presentation afterwards is
+    page-level state — the runner hands off and the page keeps the resolved
+    exercise on screen until Continue. */
 function LabRunner({
   exercise,
   state,
-  setState,
-  onExit,
+  mutate,
+  onResolved,
 }: {
   exercise: LabExercise;
   state: MistakeLabState;
-  setState: (s: MistakeLabState) => void;
-  onExit: () => void;
+  mutate: (op: (lab: MistakeLabState) => MistakeLabState) => { ok: boolean };
+  onResolved: (exercise: LabExercise, outcome: LabOutcome) => void;
 }) {
   const meta = CLASSIFICATION_META[exercise.classification];
   const [hint, setHint] = useState(false);
@@ -63,22 +68,24 @@ function LabRunner({
   const assistedRef = useRef(persistedFlags.assisted);
   const firstTryRef = useRef(persistedFlags.firstTry);
   const resolvedRef = useRef(false);
-  const [resolved, setResolved] = useState<LabOutcome | null>(null);
 
   const persistFlags = useCallback(() => {
-    setState(markFlags(state, exercise.id, { assisted: assistedRef.current, firstTry: firstTryRef.current }));
-  }, [state, exercise.id, setState]);
+    // through the cross-tab-safe path — rebased on the durable state
+    mutate((lab) => markFlags(lab, exercise.id, { assisted: assistedRef.current, firstTry: firstTryRef.current }));
+  }, [exercise.id, mutate]);
 
   const settle = useCallback(
     (outcome: LabOutcome) => {
-      if (resolvedRef.current) return;
+      if (resolvedRef.current) return; // exactly once, even under rapid repeats
       resolvedRef.current = true;
-      const next = completeCurrent(state, outcome, Date.now());
-      setState(saveLab(next).state);
-      setResolved(outcome);
+      // ATOMIC: the SR outcome, the session result and the cursor advance
+      // land in ONE durable write — a reload mid-presentation can never
+      // re-present (and re-record) the resolved exercise
+      mutate((lab) => completeCurrent(lab, outcome, Date.now()));
+      onResolved(exercise, outcome);
       playSound(outcome === 'clean' ? 'win' : 'click');
     },
-    [state, setState],
+    [exercise, mutate, onResolved],
   );
 
   const onMove = useCallback(
@@ -152,17 +159,15 @@ function LabRunner({
           <button
             className="btn btn-ghost btn-sm"
             onClick={() => {
-              const next = abandonSession(state, Date.now());
-              setState(saveLab(next).state);
-              onExit();
+              mutate((lab) => abandonSession(lab, Date.now()));
             }}
           >
             End session
           </button>
         </div>
         {hint && (
-          <p className="small muted mt-1">
-            You are looking for a better {meta.label.toLowerCase()}-class move than what was played.
+          <p className="small muted mt-1" role="status">
+            {hintFor(exercise)}
           </p>
         )}
         {revealed && (
@@ -189,24 +194,64 @@ function LabRunner({
         >
           {meta.label} · {exercise.cpl}cp lost
         </span>
-        {resolved ? (
-          <>
-            <div className="row" style={{ gap: '0.5rem', alignItems: 'center' }}>
-              <OutcomeChip outcome={resolved} />
-            </div>
-            <p className="small muted" style={{ margin: '0.4rem 0' }}>
-              The engine's move was <strong>{exercise.bestSan}</strong>. This exercise is scheduled for another visit —
-              mastery means solving it cleanly until the interval proves it stuck.
-            </p>
-            <button className="btn btn-gold" onClick={onExit}>
-              Continue
-            </button>
-          </>
-        ) : (
-          <p className="small muted" style={{ margin: 0 }}>
-            Find a better move than {exercise.playedSan}. The exact engine move is the only accepted answer — near misses count as wrong until a verified equivalence check exists. Promotions are entered as the engine's verified piece.
-          </p>
-        )}
+        <p className="small muted" style={{ margin: 0 }}>
+          Find a better move than {exercise.playedSan}. The exact engine move is the only accepted answer — near misses
+          count as wrong until a verified equivalence check exists. Promotions are entered as the engine's verified
+          piece.
+        </p>
+      </aside>
+    </div>
+  );
+}
+
+/** The RESOLVED presentation: the outcome was already recorded atomically —
+    this view keeps the exercise visible (correct move, outcome, honest
+    feedback) until Continue moves on. It holds no state that could
+    double-record: Continue only clears page-level presentation state. */
+function ResolvedView({
+  exercise,
+  outcome,
+  onContinue,
+}: {
+  exercise: LabExercise;
+  outcome: LabOutcome;
+  onContinue: () => void;
+}) {
+  const meta = CLASSIFICATION_META[exercise.classification];
+  const feedback =
+    outcome === 'clean'
+      ? 'Clean recall — the review interval grew. Only clean recalls build toward mastery.'
+      : outcome === 'after-wrong'
+        ? 'Solved after retries — the schedule resets to the start: an incorrect attempt is an honest lapse, never progress.'
+        : 'Assisted solve — the schedule resets to the start: a hint or reveal gives real information, so it cannot count as recall.';
+  return (
+    <div className="analysis-layout">
+      <div>
+        <GameBoard
+          boardId="lab-resolved"
+          fen={exercise.fenBefore}
+          orientation={exercise.side === 'w' ? 'white' : 'black'}
+          movableColor={null}
+        />
+        <p className="small mt-1" role="status">
+          {feedback}
+        </p>
+      </div>
+      <aside className="panel panel-pad">
+        <div className="section-label">Resolved</div>
+        <div className="row" style={{ gap: '0.5rem', alignItems: 'center', margin: '0.4rem 0' }}>
+          <OutcomeChip outcome={outcome} />
+        </div>
+        <p className="small" style={{ margin: '0.3rem 0' }}>
+          The engine's move was <strong>{exercise.bestSan}</strong> — you played{' '}
+          <strong style={{ color: 'var(--clay-ink)' }}>{exercise.playedSan}</strong>.
+        </p>
+        <p className="small muted" style={{ margin: '0.2rem 0 0.7rem' }}>
+          {meta.label} · {exercise.cpl}cp lost vs {exercise.opponent || 'unknown opponent'}.
+        </p>
+        <button className="btn btn-gold" onClick={onContinue}>
+          Continue
+        </button>
       </aside>
     </div>
   );
@@ -217,10 +262,35 @@ export default function MistakeLab() {
   const { profile } = useProfile();
   const [state, setState] = useState<MistakeLabState>(() => loadLab());
   const [syncNote, setSyncNote] = useState<string | null>(null);
+  // presentation-only: the exercise whose outcome was JUST recorded — it
+  // stays on screen (correct move + outcome + feedback) until Continue.
+  // The durable outcome + cursor advance already happened atomically, so
+  // losing this state to a reload can never double-record anything.
+  const [justResolved, setJustResolved] = useState<{ exercise: LabExercise; outcome: LabOutcome } | null>(null);
 
-  const persist = useCallback((s: MistakeLabState) => {
-    const res = saveLab(s);
+  // THE cross-tab-safe mutation path: every durable change is applied to a
+  // freshly read state and saved through the generation check
+  const mutate = useCallback((op: (lab: MistakeLabState) => MistakeLabState) => {
+    const res = mutateLab(op);
     setState(res.state);
+    return res;
+  }, []);
+
+  useEffect(() => {
+    // UI freshness for a stale tab: when ANOTHER tab writes the lab (a
+    // deletion, a reset, fresher progress), re-read the durable state so
+    // this tab's view — and its NEXT mutation — start from the truth.
+    // (This complements the write-side generation check; listeners alone
+    // are not what makes writes safe.)
+    const onStorage = (e: StorageEvent) => {
+      if (e.storageArea && e.storageArea !== localStorage) return;
+      if (e.key === 'gambit.mistakeLab.v1' || e.key === null) {
+        setState(loadLab());
+        setJustResolved(null); // another tab changed the world — never present stale results
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
   }, []);
 
   const stats = useMemo(() => labStats(state, Date.now()), [state]);
@@ -236,21 +306,30 @@ export default function MistakeLab() {
   );
 
   const sync = () => {
-    // harvest merges into the PAGE's current state — never a stale storage
-    // snapshot (a failed write must not be overwritten by older data)
-    const result = harvestAll(profile, state, Date.now());
-    persist(result.state);
-    if (result.gamesScanned === 0) {
-      setSyncNote('No reviewed games found — run a Review on a finished game first. The Lab only uses verified analysis.');
-      return;
-    }
-    const rejected =
-      result.gamesRejected > 0
-        ? ` ${result.gamesRejected} game${result.gamesRejected === 1 ? ' was' : 's were'} skipped — the cached review could not be verified against the game record (re-run its Review).`
-        : '';
-    setSyncNote(
-      `Added ${result.added} exercise${result.added === 1 ? '' : 's'} from ${result.gamesScanned} reviewed game${result.gamesScanned === 1 ? '' : 's'}.${rejected}`,
-    );
+    // the shared reconciliation contract over the FULL profile — applied to
+    // a freshly read state through the cross-tab-safe path; the note is
+    // built from the LAST applied attempt (retries overwrite the capture)
+    let note: string | null = null;
+    mutate((lab) => {
+      const result = harvestAll(profile, lab, Date.now());
+      if (result.gamesScanned === 0) {
+        note = 'No reviewed games found — run a Review on a finished game first. The Lab only uses verified analysis.';
+      } else {
+        const rejected =
+          result.gamesRejected > 0
+            ? ` ${result.gamesRejected} game${result.gamesRejected === 1 ? ' was' : 's were'} skipped — the cached review could not be verified against the game record (re-run its Review).`
+            : '';
+        const reconcile: string[] = [];
+        if (result.updated > 0) reconcile.push(`${result.updated} refreshed`);
+        if (result.changed > 0) reconcile.push(`${result.changed} reset after answer changes`);
+        if (result.removed > 0) reconcile.push(`${result.removed} removed`);
+        note = `Added ${result.added} exercise${result.added === 1 ? '' : 's'} from ${result.gamesScanned} reviewed game${
+          result.gamesScanned === 1 ? '' : 's'
+        }${reconcile.length > 0 ? ` · reconciled: ${reconcile.join(', ')}` : ''}.${rejected}`;
+      }
+      return result.state;
+    });
+    setSyncNote(note);
   };
 
   return (
@@ -287,26 +366,37 @@ export default function MistakeLab() {
             positions the engine actually flagged (with a verified best move) become exercises.
           </p>
         </div>
+      ) : justResolved ? (
+        // the RESOLVED presentation — outcome already durable; Continue only
+        // clears this view (the cursor already advanced)
+        <ResolvedView exercise={justResolved.exercise} outcome={justResolved.outcome} onContinue={() => setJustResolved(null)} />
       ) : session && !sessionDone && exercise ? (
         <div>
           <p className="small muted mb-1">
             Session · exercise {session.index + 1} of {session.queue.length} · {cleanCount} clean so far
           </p>
-          <LabRunner key={exercise.id} exercise={exercise} state={state} setState={persist} onExit={() => undefined} />
+          <LabRunner
+            key={exercise.id}
+            exercise={exercise}
+            state={state}
+            mutate={mutate}
+            onResolved={(ex, outcome) => setJustResolved({ exercise: ex, outcome })}
+          />
         </div>
       ) : sessionDone && session ? (
         <div className="panel panel-pad">
           <div className="section-label">Session complete</div>
           <p className="small" style={{ margin: '0.3rem 0 0.6rem' }}>
             {session.results.length} exercise{session.results.length === 1 ? '' : 's'} — {cleanCount} clean,{' '}
-            {session.results.length - cleanCount} needed help or retries. Each one is scheduled for its next visit.
+            {session.results.length - cleanCount} needed help or retries. Clean recalls grew their intervals; the rest
+            were scheduled back from the start.
           </p>
           <div className="row" style={{ gap: '0.5rem' }}>
             {session.results.map((r, i) => (
               <OutcomeChip key={`${r.id}-${i}`} outcome={r.outcome} />
             ))}
           </div>
-          <button className="btn btn-gold mt-2" onClick={() => persist({ ...state, session: null })}>
+          <button className="btn btn-gold mt-2" onClick={() => mutate((lab) => ({ ...lab, session: null }))}>
             Finish
           </button>
         </div>
@@ -318,7 +408,7 @@ export default function MistakeLab() {
                 {stats.due} exercise{stats.due === 1 ? ' is' : 's are'} due. A session takes the next{' '}
                 {Math.min(stats.due, 10)} and ends with a summary.
               </p>
-              <button className="btn btn-gold" onClick={() => persist(startSession(state, Date.now()))}>
+              <button className="btn btn-gold" onClick={() => mutate((lab) => startSession(lab, Date.now()))}>
                 Start session ({Math.min(stats.due, 10)})
               </button>
             </>
@@ -370,8 +460,9 @@ export default function MistakeLab() {
             {hiddenAnswers.size > 0
               ? 'Engine moves are hidden while their exercises wait in the active session — reveal them through Hint/Reveal on the board, which marks the attempt assisted. '
               : ''}
-            Mastered = the review interval reached {MASTERED_INTERVAL_DAYS}+ days of clean recalls. Wrong answers and
-            hints are recorded as attempts, never as clean solves.
+            Mastered = the review interval reached {MASTERED_INTERVAL_DAYS}+ days AND the latest result was a clean
+            recall. Hints, reveals and wrong answers schedule the exercise back from the start ('again') — they are
+            recorded as attempts and can never build toward mastery.
           </p>
         </div>
       )}

@@ -142,6 +142,36 @@ function writeJsonChecked(key: string, value: unknown): void {
   checkedWrite(key, JSON.stringify(value));
 }
 
+/** Write the Mistake Lab section with a MONOTONIC generation counter. The
+    lab's gen guards against stale-tab overwrites; restoring a verbatim
+    LOWER gen would let a stale tab's next write slip past that check and
+    resurrect pre-restore data — so the restored payload always carries a
+    gen past whatever was on disk (or in the backup) right before. Returns
+    the payload actually written (post-restore verification compares this). */
+function writeLabSection(value: unknown): unknown {
+  const key = keyFor('mistakeLab')!;
+  if (!isObj(value)) {
+    writeJsonChecked(key, value);
+    return value;
+  }
+  let diskGen = 0;
+  try {
+    const cur = localStorage.getItem(key);
+    if (cur !== null) {
+      const parsed = JSON.parse(cur) as { gen?: unknown } | null;
+      if (parsed && typeof parsed === 'object' && typeof parsed.gen === 'number' && Number.isFinite(parsed.gen)) {
+        diskGen = parsed.gen;
+      }
+    }
+  } catch {
+    // unreadable current value — the incoming gen still bounds the write
+  }
+  const incomingGen = isNum((value as Record<string, unknown>).gen) ? ((value as Record<string, unknown>).gen as number) : 0;
+  const written = { ...(value as Record<string, unknown>), gen: Math.max(diskGen, incomingGen) + 1 };
+  writeJsonChecked(key, written);
+  return written;
+}
+
 /** All allowlisted keys that exist right now. */
 function existingReviewIds(): string[] {
   const out: string[] = [];
@@ -232,6 +262,7 @@ export function restoreReplace(parsed: ParsedBackup): RestoreResult {
   try {
     const applied: string[] = [];
     const removed: string[] = [];
+    let labWritten: unknown; // the lab is written with a bumped gen — verification compares THIS
     for (const name of ALL_SECTIONS) {
       const value = (parsed.envelope.sections as Record<string, unknown>)[name];
       if (name === 'reviews') {
@@ -258,10 +289,14 @@ export function restoreReplace(parsed: ParsedBackup): RestoreResult {
         }
         continue;
       }
-      writeJsonChecked(key, value);
+      if (name === 'mistakeLab') {
+        labWritten = writeLabSection(value);
+      } else {
+        writeJsonChecked(key, value);
+      }
       applied.push(name);
     }
-    verifyAgainst(parsed.envelope);
+    verifyAgainst(parsed.envelope, { mistakeLab: labWritten });
     discardRecoverySnapshot(); // verified success — no recovery needed
     return summarize('replace', applied, removed);
   } catch (e) {
@@ -282,10 +317,12 @@ export function restoreReplace(parsed: ParsedBackup): RestoreResult {
   }
 }
 
-/** post-restore verification: every section read back deep-equal. */
-function verifyAgainst(envelope: BackupEnvelope): void {
+/** post-restore verification: every section read back deep-equal.
+    `written` overrides the envelope value for sections whose durable form
+    legitimately differs from the file (the lab's bumped generation). */
+function verifyAgainst(envelope: BackupEnvelope, written: Record<string, unknown> = {}): void {
   for (const name of ALL_SECTIONS) {
-    const value = (envelope.sections as Record<string, unknown>)[name];
+    const value = name in written ? written[name] : (envelope.sections as Record<string, unknown>)[name];
     if (value === undefined) continue;
     if (name === 'reviews') {
       for (const [id, rep] of Object.entries((value as Record<string, unknown>) ?? {})) {
@@ -318,6 +355,7 @@ function summarize(mode: 'replace' | 'merge', applied: string[], removed: string
 /* ---------------------------------- merge ---------------------------------- */
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 
 function readSection(name: SectionName): unknown {
   const key = keyFor(name);
@@ -350,6 +388,9 @@ function trainingIsInitial(t: unknown): boolean {
  *   still initial (fresh install), in which case the backup seeds it.
  *   SR schedules and motif contributions are never summed (double count).
  * - reviews: fill only game ids with no cached report yet.
+ * - mistakeLab: union by exercise id, existing-wins (SR histories are never
+ *   summed or overwritten); the resumable session is device-local — the
+ *   current one wins, an incoming one only seeds an empty lab.
  * - settings / activeGame / lastConfig: existing kept.
  */
 export function restoreMerge(parsed: ParsedBackup): RestoreResult {
@@ -425,6 +466,39 @@ export function restoreMerge(parsed: ParsedBackup): RestoreResult {
         wrote = true;
       }
       if (wrote) applied.push('reviews');
+    }
+
+    const incLab = incoming.mistakeLab;
+    if (isObj(incLab)) {
+      const cur = readSection('mistakeLab');
+      if (!isObj(cur)) {
+        // nothing local — the backup's lab seeds this device (cross-device
+        // recovery of exercises, SR schedules and a resumable session)
+        writeLabSection(incLab);
+        applied.push('mistakeLab');
+      } else {
+        // union by exercise id, EXISTING-WINS: the same (game,ply) on two
+        // devices is one training history — SR records are never summed or
+        // overwritten (the documented training-domain philosophy). The
+        // resumable session is device-local state: the current one wins;
+        // an incoming session only seeds a device that has none.
+        const curEx = Array.isArray(cur.exercises) ? (cur.exercises as unknown[]) : [];
+        const incEx = Array.isArray(incLab.exercises) ? (incLab.exercises as unknown[]) : [];
+        const curIds = new Set(curEx.filter(isObj).map((x) => String((x as { id?: unknown }).id ?? '')).filter(Boolean));
+        const additions = incEx.filter((x) => isObj(x) && !curIds.has(String((x as { id?: unknown }).id ?? '')));
+        const curSession = isObj(cur.session) ? cur.session : null;
+        const incSession = isObj(incLab.session) ? incLab.session : null;
+        const lastHarvest = Math.max(isNum(cur.lastHarvestAt) ? (cur.lastHarvestAt as number) : 0, isNum(incLab.lastHarvestAt) ? (incLab.lastHarvestAt as number) : 0);
+        if (additions.length > 0 || (!curSession && incSession)) {
+          writeLabSection({
+            ...cur,
+            exercises: additions.length > 0 ? [...curEx, ...additions] : curEx,
+            session: curSession ?? incSession ?? undefined,
+            lastHarvestAt: lastHarvest > 0 ? lastHarvest : undefined,
+          });
+          applied.push('mistakeLab');
+        }
+      }
     }
 
     discardRecoverySnapshot(); // verified success — no recovery needed

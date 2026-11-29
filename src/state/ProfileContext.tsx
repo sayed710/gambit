@@ -4,7 +4,7 @@ import type { GameRecord } from '../lib/types';
 import { loadJSON } from '../lib/storage';
 import { checkedSetJSON } from '../lib/persist';
 import { clearPersistStatus, pruneUnsavedGames, reportPersistFailure, removeUnsavedGame } from '../lib/persistStatus';
-import { emptyLabAfterReset, loadLab, purgeGame, saveLab } from '../lib/mistakeLab';
+import { emptyLabAfterReset, mutateLab, purgeGame } from '../lib/mistakeLab';
 
 interface PuzzleStats {
   rating: number;
@@ -197,8 +197,9 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
   const deleteGame = useCallback((id: string) => {
     setProfile((p) => ({ ...p, games: p.games.filter((g) => g.id !== id) }));
     // derived data reconciles too: a deleted game's lab exercises (and any
-    // session references) leave the Mistake Lab immediately
-    saveLab(purgeGame(loadLab(), id));
+    // session references) leave the Mistake Lab immediately — through the
+    // cross-tab-safe mutation path, so a stale tab cannot resurrect them
+    mutateLab((lab) => purgeGame(lab, id));
   }, []);
 
   const togglePin = useCallback((id: string) => {
@@ -210,7 +211,9 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
 
   const resetAll = useCallback(() => {
     setProfile({ ...DEFAULT_PROFILE, joined: Date.now() });
-    saveLab(emptyLabAfterReset()); // a profile reset clears its derived lab
+    // a profile reset clears its derived lab — through the cross-tab-safe
+    // mutation path, so a stale tab's later write cannot undo the reset
+    mutateLab(() => emptyLabAfterReset());
   }, []);
 
   const value = useMemo(() => ({ profile, recordGame, importGameRecord, recordPuzzle, deleteGame, togglePin, resetAll }), [profile, recordGame, importGameRecord, recordPuzzle, deleteGame, togglePin, resetAll]);

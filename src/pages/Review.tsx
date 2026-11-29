@@ -17,7 +17,7 @@ import type { GameRecord } from '../lib/types';
 import { evalToUnit } from '../lib/review';
 import { runGameAnalysis, plyEvalFromEngineResult } from '../lib/reviewRunner';
 import { criticalMoments, isReportCacheUsable, isReportComplete, refineGreatMoves, CLASSIFICATION_META, CLASSIFICATION_GLYPH, CRITICAL_CLASSES } from '../lib/review';
-import { harvestFromGame, loadLab, saveLab, sendGameToLab } from '../lib/mistakeLab';
+import { mutateLab, sendGameToLab } from '../lib/mistakeLab';
 import { pressureCorrelation, timingStats } from '../lib/timeAnalytics';
 import { buildCoachLessons, type CoachLesson } from '../lib/coachEngine';
 import { contributeGameMotifs, motifAnalysisForReport } from '../lib/motifReview';
@@ -840,22 +840,34 @@ export default function Review() {
                   className="btn btn-ghost btn-sm mt-2"
                   onClick={() => {
                     if (!report || !record) return;
-                    // single-game merge — never orphan-reconciles other games' exercises
-                    const verified = harvestFromGame(record, report, Date.now());
-                    if (verified.status === 'rejected') {
-                      toast('This game’s cached review could not be verified against the game record — nothing was sent. Re-run the Review to refresh it.');
-                      return;
-                    }
-                    const merge = sendGameToLab(loadLab(), verified.exercises, Date.now());
-                    const saved = saveLab(merge.state);
-                    if (!saved.ok) {
+                    // the SHARED reconciliation contract, scoped to this one
+                    // game: refreshed reports update/remove stale exercises,
+                    // unchanged decisions keep their SR progress, and an
+                    // unverifiable report changes nothing. The counts come
+                    // from the LAST applied attempt (retries overwrite them).
+                    let counts = { added: 0, updated: 0, changed: 0, removed: 0, rejected: false };
+                    const res = mutateLab((lab) => {
+                      const r = sendGameToLab(lab, record, report, Date.now());
+                      counts = { added: r.added, updated: r.updated, changed: r.changed, removed: r.removed, rejected: r.rejected };
+                      return r.state;
+                    });
+                    if (!res.ok) {
                       toast('Could not save to the Lab — storage rejected the write. The storage banner has details.');
                       return;
                     }
+                    if (counts.rejected) {
+                      toast('This game’s cached review could not be verified against the game record — nothing was sent. Re-run the Review to refresh it.');
+                      return;
+                    }
+                    const refresh = counts.updated + counts.changed + counts.removed;
                     toast(
-                      merge.added > 0
-                        ? `Sent ${merge.added} mistake${merge.added === 1 ? '' : 's'} to the Lab — Train → Mistake Lab.`
-                        : 'Nothing new to send — this game’s review has no critical decisions with a verified best move (or they are already in the Lab).',
+                      counts.added > 0
+                        ? `Sent ${counts.added} mistake${counts.added === 1 ? '' : 's'} to the Lab — Train → Mistake Lab.${
+                            refresh > 0 ? ` Also reconciled: ${refresh} refreshed.` : ''
+                          }`
+                        : refresh > 0
+                          ? `The Lab was reconciled with this review: ${refresh} exercise${refresh === 1 ? '' : 's'} updated, reset or removed to match the verified report.`
+                          : 'Nothing new to send — this game’s review has no critical decisions with a verified best move (or they are already in the Lab).',
                     );
                   }}
                   disabled={!report || analyzing}

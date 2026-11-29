@@ -11,15 +11,22 @@ import {
   dueExercises,
   emptyLabState,
   gradeLabMove,
+  hintFor,
   loadLab,
   harvestAll,
   harvestFromGame,
   isMastered,
   labStats,
+  markFlags,
   MASTERED_INTERVAL_DAYS,
   MAX_PER_GAME,
+  mutateLab,
   outcomeToGrade,
   promotionPieceFor,
+  purgeGame,
+  reconcileGame,
+  saveLab,
+  sendGameToLab,
   startSession,
   type LabExercise,
   type MistakeLabState,
@@ -320,10 +327,12 @@ describe('practice semantics', () => {
     expect(promotionPieceFor('Nf3')).toBe('q'); // no promotion -> queen default
   });
 
-  it('outcomes map to honest SR grades', () => {
+  it('outcomes map to honest SR grades (only clean recalls are a full success)', () => {
     expect(outcomeToGrade('clean')).toBe('good');
-    expect(outcomeToGrade('after-wrong')).toBe('hard');
-    expect(outcomeToGrade('assisted')).toBe('hard');
+    // the milestone policy: assisted solves and solves-after-wrong schedule
+    // back as 'again' (interval reset) — they can never build toward mastery
+    expect(outcomeToGrade('after-wrong')).toBe('again');
+    expect(outcomeToGrade('assisted')).toBe('again');
   });
 
   it('applyOutcome records the attempt and schedules SR', () => {
@@ -337,12 +346,57 @@ describe('practice semantics', () => {
     expect(state.exercises[0].lastPracticed).toBe(NOW);
   });
 
-  it('mastery is interval-based, never a fake counter', () => {
+  it('mastery needs the interval AND a clean last result (honest milestone policy)', () => {
     const { rec, report } = gameWithMistake();
     const [ex] = harvestFromGame(rec, report, NOW).exercises;
     expect(isMastered(ex)).toBe(false);
-    const mastered: LabExercise = { ...ex, sr: { ...ex.sr, interval: MASTERED_INTERVAL_DAYS } };
-    expect(isMastered(mastered)).toBe(true);
+    const cleanMastered: LabExercise = { ...ex, sr: { ...ex.sr, interval: MASTERED_INTERVAL_DAYS, lastResult: 'good' } };
+    expect(isMastered(cleanMastered)).toBe(true);
+    // an interval past the threshold whose LAST result was not a clean
+    // recall is NOT mastered — the conjunction is the policy
+    const lapsed: LabExercise = { ...ex, sr: { ...ex.sr, interval: MASTERED_INTERVAL_DAYS, lastResult: 'again' } };
+    expect(isMastered(lapsed)).toBe(false);
+  });
+
+  it('REGRESSION: repeated Reveal-assisted solves can NEVER produce mastery', () => {
+    const { rec, report } = gameWithMistake();
+    const [ex] = harvestFromGame(rec, report, NOW).exercises;
+    let state: MistakeLabState = { ...emptyLabState(), exercises: [ex] };
+    for (let i = 0; i < 12; i += 1) {
+      state = applyOutcome(state, ex.id, 'assisted', NOW + i * DAY);
+    }
+    const x = state.exercises[0];
+    expect(x.attempts).toBe(12);
+    // every 'again' reset the interval to 0 — nothing accumulated
+    expect(x.sr.interval).toBe(0);
+    expect(x.sr.lastResult).toBe('again');
+    expect(isMastered(x)).toBe(false);
+  });
+
+  it('REGRESSION: repeated wrong attempts can NEVER produce mastery', () => {
+    const { rec, report } = gameWithMistake();
+    const [ex] = harvestFromGame(rec, report, NOW).exercises;
+    let state: MistakeLabState = { ...emptyLabState(), exercises: [ex] };
+    for (let i = 0; i < 12; i += 1) {
+      state = applyOutcome(state, ex.id, 'after-wrong', NOW + i * DAY);
+    }
+    const x = state.exercises[0];
+    expect(x.sr.interval).toBe(0);
+    expect(x.sr.lapses).toBe(12);
+    expect(isMastered(x)).toBe(false);
+  });
+
+  it('REGRESSION: legitimate clean recalls DO reach mastery', () => {
+    const { rec, report } = gameWithMistake();
+    const [ex] = harvestFromGame(rec, report, NOW).exercises;
+    let state: MistakeLabState = { ...emptyLabState(), exercises: [ex] };
+    for (let i = 0; i < 12 && !isMastered(state.exercises[0]); i += 1) {
+      state = applyOutcome(state, ex.id, 'clean', NOW + i * 30 * DAY);
+    }
+    const x = state.exercises[0];
+    expect(x.sr.interval).toBeGreaterThanOrEqual(MASTERED_INTERVAL_DAYS);
+    expect(x.sr.lastResult).toBe('good');
+    expect(isMastered(x)).toBe(true);
   });
 });
 
@@ -897,5 +951,285 @@ describe('report cache verification (shared by Review fast path + Lab harvest)',
     const { report } = gameWithMistake();
     expect(verifyReportAgainstGame(report, ['e4', 'e5', 'Qh5', 'Nc6', 'Bc4', 'Nf6', 'Qxf7#', 'Ke7'], undefined).ok).toBe(false);
     expect(verifyReportAgainstGame(report, ['e4', 'Zz9'], undefined).ok).toBe(false);
+  });
+});
+
+describe('reconciliation — the ONE shared contract (Sync + Review send)', () => {
+  function labWithProgress(): { rec: GameRecord; report: GameReport; state: MistakeLabState } {
+    const { rec, report } = gameWithMistake();
+    const [ex] = harvestFromGame(rec, report, NOW).exercises;
+    const state: MistakeLabState = {
+      ...emptyLabState(),
+      exercises: [{ ...ex, attempts: 3, solved: 2, sr: { ...ex.sr, interval: 7, due: NOW + 7 * DAY, reps: 3, lastResult: 'good' } }],
+    };
+    return { rec, report, state };
+  }
+
+  it('an UNCHANGED decision refreshes metadata but preserves SR progress', () => {
+    const { rec, state } = labWithProgress();
+    // same position + same canonical answer, different class/cpl text
+    const refreshed = reportFor(GAME_MOVES, { 2: { classification: 'mistake' as MoveClass, cpl: 280, bestSan: 'Nf3' } });
+    const res = reconcileGame(state, rec, refreshed, NOW + DAY);
+    expect(res.rejected).toBe(false);
+    expect(res.updated).toBe(1);
+    expect(res.added).toBe(0);
+    expect(res.removed).toBe(0);
+    expect(res.changed).toBe(0);
+    const x = res.state.exercises[0];
+    expect(x.classification).toBe('mistake'); // metadata refreshed
+    expect(x.cpl).toBe(280);
+    expect(x.attempts).toBe(3); // progress SURVIVES
+    expect(x.sr.interval).toBe(7);
+    expect(x.sr.lastResult).toBe('good');
+  });
+
+  it('a CHANGED verified answer resets answer-dependent progress and leaves the active session', () => {
+    const { rec, state } = labWithProgress();
+    // a lab with TWO report-backed exercises and an active session whose
+    // cursor already resolved the first one
+    const base = reportFor(GAME_MOVES, {
+      2: MISTAKE_AT_2,
+      4: { classification: 'mistake' as MoveClass, cpl: 150, bestSan: 'Nf3' },
+    });
+    const seeded = reconcileGame(state, rec, base, NOW).state;
+    const withSession: MistakeLabState = {
+      ...seeded,
+      session: {
+        queue: ['g1:2', 'g1:4'],
+        index: 1,
+        startedAt: NOW,
+        results: [{ id: 'g1:2', outcome: 'clean' }],
+        flags: { 'g1:2': { assisted: true, firstTry: false } },
+      },
+    };
+    // the re-reviewed report says the engine's best at ply 2 is now Be2
+    const reReport = reportFor(GAME_MOVES, {
+      2: { classification: 'blunder' as MoveClass, cpl: 320, bestSan: 'Be2' },
+      4: { classification: 'mistake' as MoveClass, cpl: 150, bestSan: 'Nf3' },
+    });
+    const res = reconcileGame(withSession, rec, reReport, NOW + DAY);
+    expect(res.rejected).toBe(false);
+    expect(res.changed).toBe(1);
+    expect(res.updated).toBe(1); // g1:4 is unchanged — progress survives
+    const x = res.state.exercises.find((e) => e.id === 'g1:2')!;
+    expect(x.bestSan).toBe('Be2');
+    expect(x.attempts).toBe(0); // answer-dependent progress RESET
+    expect(x.solved).toBe(0);
+    expect(x.sr.interval).toBe(0);
+    expect(x.sr.lastResult).toBeNull();
+    // the session no longer serves it: the stale result/flags are gone and
+    // the cursor re-anchors onto the next real work
+    expect(res.state.session?.queue).toEqual(['g1:4']);
+    expect(res.state.session?.index).toBe(0);
+    expect(res.state.session?.results).toEqual([]);
+    expect(res.state.session?.flags['g1:2']).toBeUndefined();
+    // the unchanged sibling survives in both places
+    expect(res.state.exercises.find((e) => e.id === 'g1:4')).toBeTruthy();
+  });
+
+  it('an UNCHANGED exercise inside an active session is untouched (no re-serve, no reset)', () => {
+    const { rec, state } = labWithProgress();
+    const base = reportFor(GAME_MOVES, {
+      2: MISTAKE_AT_2,
+      4: { classification: 'mistake' as MoveClass, cpl: 150, bestSan: 'Nf3' },
+    });
+    const seeded = reconcileGame(state, rec, base, NOW).state;
+    const withSession: MistakeLabState = {
+      ...seeded,
+      session: { queue: ['g1:2', 'g1:4'], index: 1, startedAt: NOW, results: [{ id: 'g1:2', outcome: 'clean' }], flags: {} },
+    };
+    const res = reconcileGame(withSession, rec, base, NOW + DAY);
+    expect(res.updated).toBe(2);
+    expect(res.changed).toBe(0);
+    expect(res.removed).toBe(0);
+    expect(res.state.session?.queue).toEqual(['g1:2', 'g1:4']);
+    expect(res.state.session?.index).toBe(1);
+    expect(res.state.session?.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]);
+    expect(res.state.exercises.find((e) => e.id === 'g1:2')?.sr.interval).toBe(7);
+  });
+
+  it('a decision that is NO LONGER ELIGIBLE is removed (with its session refs)', () => {
+    const { rec, state } = labWithProgress();
+    const base = reportFor(GAME_MOVES, {
+      2: MISTAKE_AT_2,
+      4: { classification: 'mistake' as MoveClass, cpl: 150, bestSan: 'Nf3' },
+    });
+    const seeded = reconcileGame(state, rec, base, NOW).state;
+    const withSession: MistakeLabState = {
+      ...seeded,
+      session: { queue: ['g1:2', 'g1:4'], index: 1, startedAt: NOW, results: [{ id: 'g1:2', outcome: 'clean' }], flags: {} },
+    };
+    // the re-reviewed report no longer flags ply 2 as critical (ply 4 stays)
+    const res = reconcileGame(withSession, rec, reportFor(GAME_MOVES, { 4: { classification: 'mistake' as MoveClass, cpl: 150, bestSan: 'Nf3' } }), NOW + DAY);
+    expect(res.removed).toBe(1);
+    expect(res.state.exercises.map((e) => e.id)).toEqual(['g1:4']);
+    expect(res.state.session?.queue).toEqual(['g1:4']);
+    expect(res.state.session?.index).toBe(0);
+    expect(res.state.session?.results).toEqual([]);
+  });
+
+  it('an INVALID refreshed report is REJECTED — previously valid exercises stay untouched', () => {
+    const { rec, report, state } = labWithProgress();
+    // same-length cache with a WRONG SAN — the shared verifier refuses it
+    const corrupt: GameReport = {
+      ...report,
+      reviews: report.reviews.map((r, i) => (i === 4 ? { ...r, san: 'Qf3' } : r)),
+    };
+    const before = JSON.stringify(state);
+    const res = reconcileGame(state, rec, corrupt, NOW + DAY);
+    expect(res.rejected).toBe(true);
+    expect(JSON.stringify(res.state)).toBe(before); // byte-identical, nothing replaced
+  });
+
+  it('genuinely NEW eligible decisions are added worst-first within the per-game cap', () => {
+    const { rec } = labWithProgress();
+    const two = reportFor(GAME_MOVES, {
+      2: MISTAKE_AT_2,
+      4: { classification: 'mistake' as MoveClass, cpl: 150, bestSan: 'Nf3' },
+    });
+    const res = reconcileGame(emptyLabState(), rec, two, NOW);
+    expect(res.added).toBe(2);
+    expect(res.state.exercises).toHaveLength(2);
+  });
+
+  it('Review send and Sync run the SAME contract on the same inputs', () => {
+    const { rec, report, state } = labWithProgress();
+    const viaReconcile = reconcileGame(state, rec, report, NOW);
+    const viaSend = sendGameToLab(state, rec, report, NOW);
+    expect(viaSend.state).toEqual(viaReconcile.state);
+    expect(viaSend.added).toBe(viaReconcile.added);
+    expect(viaSend.updated).toBe(viaReconcile.updated);
+  });
+
+  it('harvestAll reconciles a REFRESHED report and reports the counters', () => {
+    const { rec, report } = gameWithMistake();
+    localStorage.setItem('gambit.review.g1', JSON.stringify(report));
+    const first = harvestAll({ games: [rec] }, emptyLabState(), NOW);
+    expect(first.added).toBe(1);
+    // the review is re-run: the engine's best move for the same position changes
+    localStorage.setItem('gambit.review.g1', JSON.stringify(reportFor(GAME_MOVES, { 2: { classification: 'blunder' as MoveClass, cpl: 320, bestSan: 'Be2' } })));
+    const second = harvestAll({ games: [rec] }, first.state, NOW + DAY);
+    expect(second.changed).toBe(1);
+    expect(second.state.exercises[0].bestSan).toBe('Be2');
+    expect(second.state.exercises[0].attempts).toBe(0); // reset with the new answer
+  });
+});
+
+describe('cross-tab write safety (generation check)', () => {
+  function seededLab(): MistakeLabState {
+    const { rec, report } = gameWithMistake();
+    // harvestAll reads the review cache from durable storage — seed it first
+    localStorage.setItem('gambit.review.g1', JSON.stringify(report));
+    const seeded = harvestAll({ games: [rec] }, emptyLabState(), NOW).state;
+    expect(seeded.exercises).toHaveLength(1);
+    expect(saveLab(seeded).ok).toBe(true);
+    return loadLab();
+  }
+
+  it('delete in tab A cannot be resurrected by a stale write from tab B', () => {
+    const { rec } = gameWithMistake();
+    const stale = seededLab(); // tab B's snapshot (gen G)
+    // tab A deletes the game's exercises through the safe path (gen G+1)
+    expect(mutateLab((lab) => purgeGame(lab, rec.id)).ok).toBe(true);
+    expect(loadLab().exercises).toHaveLength(0);
+    // tab B writes its STALE snapshot back — REJECTED, the deletion survives
+    const staleWrite = saveLab(stale);
+    expect(staleWrite.ok).toBe(false);
+    expect(loadLab().exercises).toHaveLength(0);
+  });
+
+  it('a profile reset in tab A cannot be undone by a stale write from tab B', () => {
+    const stale = seededLab();
+    expect(mutateLab(() => emptyLabState()).ok).toBe(true); // the reset (gen bump)
+    expect(saveLab(stale).ok).toBe(false); // the stale snapshot is refused
+    expect(loadLab().exercises).toHaveLength(0);
+  });
+
+  it('competing training updates BOTH survive (each writer rebases on fresh state)', () => {
+    const { rec, report } = gameWithMistake();
+    const [ex] = harvestFromGame(rec, report, NOW).exercises;
+    const a: LabExercise = { ...ex, id: 'g1:2' };
+    const b: LabExercise = { ...ex, id: 'g1:9', ply: 9, fenBefore: ex.fenBefore };
+    saveLab({ ...emptyLabState(), exercises: [a, b] });
+    // two "tabs" each record an attempt on a DIFFERENT exercise — both land
+    expect(mutateLab((lab) => applyOutcome(lab, 'g1:2', 'clean', NOW)).ok).toBe(true);
+    expect(mutateLab((lab) => applyOutcome(lab, 'g1:9', 'assisted', NOW)).ok).toBe(true);
+    const done = loadLab();
+    expect(done.exercises.find((x) => x.id === 'g1:2')?.attempts).toBe(1);
+    expect(done.exercises.find((x) => x.id === 'g1:9')?.attempts).toBe(1);
+  });
+
+  it('an operation is applied to the FRESH durable state, never to a stale snapshot', () => {
+    const { rec, report } = gameWithMistake();
+    const [ex] = harvestFromGame(rec, report, NOW).exercises;
+    const a: LabExercise = { ...ex, id: 'g1:2' };
+    const b: LabExercise = { ...ex, id: 'g1:9', ply: 9, fenBefore: ex.fenBefore };
+    saveLab({
+      ...emptyLabState(),
+      exercises: [a, b],
+      session: { queue: ['g1:2', 'g1:9'], index: 0, startedAt: NOW, results: [], flags: {} },
+    });
+    // "tab A" marks b assisted; "tab B" (which read BEFORE that) then bumps
+    // a's attempts through mutateLab — the op rebases: BOTH effects persist
+    mutateLab((lab) => markFlags(lab, 'g1:9', { assisted: true }));
+    expect(mutateLab((lab) => applyOutcome(lab, 'g1:2', 'clean', NOW)).ok).toBe(true);
+    const done = loadLab();
+    expect(done.exercises.find((x) => x.id === 'g1:2')?.attempts).toBe(1);
+    expect(done.session?.flags['g1:9']?.assisted).toBe(true);
+  });
+
+  it('a restore (gen bumped) rejects stale holders — no resurrection of pre-restore data', () => {
+    const stale = seededLab();
+    // a restore writes a DIFFERENT lab payload with a generation past the disk's
+    const incoming = { ...emptyLabState(), exercises: [{ ...stale.exercises[0], id: 'restored:1', gameId: 'restored' }] };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify({ ...incoming, gen: stale.gen + 1 }));
+    expect(saveLab(stale).ok).toBe(false); // the stale holder cannot overwrite the restore
+    expect(loadLab().exercises.map((x) => x.id)).toEqual(['restored:1']);
+  });
+
+  it('a no-op operation does not write (the generation stays put)', () => {
+    seededLab();
+    const before = loadLab().gen;
+    expect(mutateLab((lab) => lab).ok).toBe(true);
+    expect(loadLab().gen).toBe(before);
+  });
+
+  it('legacy payloads without a generation still load and write (backward compatible)', () => {
+    const { rec, report } = gameWithMistake();
+    const [ex] = harvestFromGame(rec, report, NOW).exercises;
+    // a pre-upgrade payload: no gen field at all
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify({ version: 1, exercises: [ex], session: null, lastHarvestAt: null }));
+    const loaded = loadLab();
+    expect(loaded.exercises).toHaveLength(1); // loads fine
+    expect(mutateLab((lab) => applyOutcome(lab, ex.id, 'clean', NOW)).ok).toBe(true); // and writes
+    expect(loadLab().exercises[0].attempts).toBe(1);
+  });
+});
+
+describe('hints (meaningful, answer-safe)', () => {
+  it('names the moving piece and its starting square WITHOUT the destination', () => {
+    const { rec, report } = gameWithMistake();
+    const [ex] = harvestFromGame(rec, report, NOW).exercises; // best Nf3
+    const h = hintFor(ex);
+    expect(h).toContain('knight');
+    expect(h).toContain('g1'); // the FROM square — real information
+    expect(h).not.toContain('f3'); // the destination is NOT leaked
+    expect(h).not.toContain('Nf3');
+  });
+
+  it('handles pawn moves and mate-suffixed answers', () => {
+    const { rec, report } = gameWithMistake();
+    const [ex] = harvestFromGame(rec, report, NOW).exercises;
+    const pawn: LabExercise = { ...ex, id: 'p:1', fenBefore: new Chess().fen(), bestSan: 'e4' };
+    const hp = hintFor(pawn);
+    expect(hp).toContain('pawn');
+    expect(hp).toContain('e2');
+    expect(hp).not.toContain('e4');
+    const rookMate: LabExercise = { ...ex, id: 'r:1', fenBefore: '6k1/5ppp/8/8/8/8/8/4R2K w - - 0 1', bestSan: 'Re8#' };
+    const hr = hintFor(rookMate);
+    expect(hr).toContain('rook');
+    expect(hr).toContain('e1');
+    expect(hr).not.toContain('e8');
+    expect(hr).not.toContain('Re8');
   });
 });

@@ -69,6 +69,10 @@ export interface LabSession {
 
 export interface MistakeLabState {
   version: 1;
+  /** optimistic-concurrency generation: bumped by EVERY durable write, so a
+      stale tab holding an older snapshot is detected instead of silently
+      overwriting newer data (deletions, resets, fresher progress). */
+  gen: number;
   exercises: LabExercise[];
   /** interrupted session — resumable */
   session: LabSession | null;
@@ -77,7 +81,7 @@ export interface MistakeLabState {
 }
 
 export function emptyLabState(): MistakeLabState {
-  return { version: 1, exercises: [], session: null, lastHarvestAt: null };
+  return { version: 1, gen: 0, exercises: [], session: null, lastHarvestAt: null };
 }
 
 /** A brand-new exercise schedule: immediately due, no history. */
@@ -176,6 +180,7 @@ function normalizeState(raw: unknown): MistakeLabState {
   const saneSession = sanitizeSession(session, exercises);
   return {
     version: 1,
+    gen: counter(state.gen),
     exercises,
     session: saneSession,
     lastHarvestAt: typeof state.lastHarvestAt === 'number' ? state.lastHarvestAt : null,
@@ -186,16 +191,60 @@ export function loadLab(): MistakeLabState {
   return normalizeState(loadJSON<unknown>(MISTAKE_LAB_KEY, emptyLabState()));
 }
 
-/** Verified write + banner reporting (PR-A convention). Returns the
-    state that is now durable-truth (caller refreshes from it). */
+/** The generation currently on disk (-1 when unreadable — never trust it). */
+function diskGen(): number {
+  try {
+    const raw = localStorage.getItem(`gambit.${MISTAKE_LAB_KEY}`);
+    if (raw === null) return -1;
+    const parsed = JSON.parse(raw) as { gen?: unknown } | null;
+    return parsed && typeof parsed === 'object' && typeof parsed.gen === 'number' && Number.isFinite(parsed.gen)
+      ? parsed.gen
+      : -1;
+  } catch {
+    return -1;
+  }
+}
+
+/** Verified, generation-checked write (PR-A convention + cross-tab safety).
+    A snapshot read BEFORE another tab's write is REJECTED here instead of
+    silently overwriting that write — the caller rebases through mutateLab.
+    Returns the state that is now durable-truth (caller refreshes from it). */
 export function saveLab(state: MistakeLabState): { ok: boolean; state: MistakeLabState } {
-  const res = checkedSetJSON(MISTAKE_LAB_KEY, state);
+  const current = diskGen();
+  if (current !== -1 && state.gen !== current) {
+    // stale snapshot: never overwrite newer durable data
+    return { ok: false, state: loadLab() };
+  }
+  const res = checkedSetJSON(MISTAKE_LAB_KEY, { ...state, gen: state.gen + 1 });
   if (res.ok) {
     clearPersistStatus(`gambit.${MISTAKE_LAB_KEY}`);
-    return { ok: true, state };
+    return { ok: true, state: normalizeState({ ...state, gen: state.gen + 1 }) };
   }
   reportPersistFailure(res.kind, `gambit.${MISTAKE_LAB_KEY}`, 'mistake lab', res.detail);
   return { ok: false, state };
+}
+
+/** THE single write path for every lab mutation. The operation is applied
+    to a FRESHLY READ state and saved through the generation check — an
+    interleaved write from another tab makes the save fail and the operation
+    REBASE onto the newer durable state (bounded retries), so deletions,
+    resets and fresher progress from another tab can never be resurrected.
+    HONESTY NOTE: localStorage offers no cross-tab atomicity (no
+    compare-and-swap) — this is best-effort optimistic concurrency that
+    reconciles or rejects stale writers, NOT a transaction. */
+export function mutateLab(operation: (state: MistakeLabState) => MistakeLabState): { ok: boolean; state: MistakeLabState } {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const current = loadLab();
+    const next = operation(current);
+    if (next === current) return { ok: true, state: current }; // a no-op op: nothing to persist
+    // the generation is WRITE-PATH infrastructure: it is stamped from the
+    // freshly read state, so an operation may build a wholesale-new state
+    // (a profile reset, a restore) without knowing about generations
+    const res = saveLab({ ...next, gen: current.gen });
+    if (res.ok) return res;
+  }
+  // safely rejected after bounded retries — the durable state stands
+  return { ok: false, state: loadLab() };
 }
 
 /* ---------------- harvest ---------------- */
@@ -204,6 +253,12 @@ export interface HarvestResult {
   state: MistakeLabState;
   /** exercises ADDED by this harvest */
   added: number;
+  /** decisions whose metadata refreshed (SR progress preserved) */
+  updated: number;
+  /** decisions whose position/answer changed (progress reset) */
+  changed: number;
+  /** decisions no longer eligible (removed) */
+  removed: number;
   /** games scanned (those with a review cache) */
   gamesScanned: number;
   /** games whose cached review could not be verified against the record */
@@ -236,7 +291,7 @@ export interface GameHarvest {
   exercises: LabExercise[];
 }
 
-export function harvestFromGame(record: GameRecord, report: GameReport, now: number): GameHarvest {
+export function harvestFromGame(record: GameRecord, report: GameReport, now: number, opts: { cap?: number } = {}): GameHarvest {
   // ONE shared, chess-backed verification (review.ts): lengths agree,
   // every stored move replays legally (noncanonical spellings allowed),
   // and each cached review names the same canonical move + mover color.
@@ -285,17 +340,135 @@ export function harvestFromGame(record: GameRecord, report: GameReport, now: num
     });
   }
   // worst first, then cap: the lab trains the sharpest mistakes
-  return { status: 'ok', exercises: candidates.sort((a, b) => b.cpl - a.cpl).slice(0, MAX_PER_GAME) };
+  // (reconciliation passes an UNCAPPED extraction — it decides eligibility
+  // per ply and applies the cap only to NEW additions)
+  const cap = opts.cap ?? MAX_PER_GAME;
+  return { status: 'ok', exercises: candidates.sort((a, b) => b.cpl - a.cpl).slice(0, cap) };
+}
+
+/** Drop ids from an active session with a deterministic cursor re-anchor:
+    entries removed BEFORE the cursor pull it back (the same exercise stays
+    current), an entry AT the cursor serves the next survivor, and results/
+    flags of the dropped ids are deleted (their recorded attempt no longer
+    describes the exercise). */
+function purgeSessionIds(
+  session: MistakeLabState['session'],
+  ids: ReadonlySet<string>,
+  exercises: LabExercise[],
+): MistakeLabState['session'] {
+  if (!session || ids.size === 0) return session;
+  const queue = session.queue.filter((id) => !ids.has(id));
+  const removedBefore = session.queue.slice(0, session.index).filter((id) => ids.has(id)).length;
+  const index = Math.max(0, Math.min(session.index - removedBefore, queue.length));
+  const results = session.results.filter((r) => !ids.has(r.id));
+  const flags = { ...session.flags };
+  for (const id of ids) delete flags[id];
+  return sanitizeSession({ ...session, queue, index, results, flags }, exercises);
+}
+
+export interface ReconcileResult {
+  state: MistakeLabState;
+  /** exercises added (newly eligible decisions) */
+  added: number;
+  /** exercises removed (no longer eligible) */
+  removed: number;
+  /** metadata-only refreshes (same position + same canonical answer — SR
+      progress survives) */
+  updated: number;
+  /** position or verified answer CHANGED — content replaced and all
+      answer-dependent progress reset (fresh schedule, zero counters, the
+      exercise leaves any active session) */
+  changed: number;
+  /** the report could not be verified — the lab was left UNTOUCHED */
+  rejected: boolean;
 }
 
 /**
- * Harvest every completed game that HAS a review cache. Existing
- * exercises keep their identity (id) and their SR progress; only
- * genuinely new (game, ply) pairs are added.
+ * THE one shared reconciliation contract, used by BOTH Sync (full-profile)
+ * and Review's "Send mistakes to the Lab" (single game): rebuild one
+ * game's exercises from its VERIFIED report.
+ * - an invalid/incomplete report is REJECTED — previously valid exercises
+ *   are never destructively replaced;
+ * - exercises no longer eligible are removed;
+ * - unchanged decisions (same position + same canonical answer) keep their
+ *   SR progress and only refresh source metadata;
+ * - a changed position or answer resets ALL answer-dependent progress and
+ *   pulls the exercise out of any active session (it becomes due fresh);
+ * - genuinely new eligible decisions are added, worst-first, up to the
+ *   per-game cap (already-stored eligible exercises are grandfathered).
+ */
+export function reconcileGame(state: MistakeLabState, record: GameRecord, report: GameReport, now: number): ReconcileResult {
+  // full verification + per-ply extraction, UNCAPPED: eligibility is per
+  // decision, not per cap — the cap only bounds NEW additions below
+  let harvest: GameHarvest;
+  try {
+    harvest = harvestFromGame(record, report, now, { cap: Number.MAX_SAFE_INTEGER });
+  } catch {
+    return { state, added: 0, removed: 0, updated: 0, changed: 0, rejected: true };
+  }
+  if (harvest.status === 'rejected') {
+    return { state, added: 0, removed: 0, updated: 0, changed: 0, rejected: true };
+  }
+  const freshById = new Map(harvest.exercises.map((x) => [x.id, x]));
+  const removedIds: string[] = [];
+  const changedIds: string[] = [];
+  let updated = 0;
+  const reconciled: LabExercise[] = [];
+  for (const old of state.exercises.filter((x) => x.gameId === record.id)) {
+    const fresh = freshById.get(old.id);
+    if (!fresh) {
+      removedIds.push(old.id); // decision is no longer eligible (re-graded, or played the best move)
+      continue;
+    }
+    if (fresh.fenBefore === old.fenBefore && fresh.bestSan === old.bestSan) {
+      // the SAME decision — possibly refreshed metadata; progress survives
+      reconciled.push({
+        ...old,
+        playedSan: fresh.playedSan,
+        classification: fresh.classification,
+        cpl: fresh.cpl,
+        opponent: fresh.opponent,
+        playedAt: fresh.playedAt,
+      });
+      updated += 1;
+    } else {
+      // position or verified answer changed — the old progress describes a
+      // different exercise now: reset it completely
+      reconciled.push({ ...fresh, createdAt: old.createdAt });
+      changedIds.push(old.id);
+    }
+    freshById.delete(old.id);
+  }
+  // genuinely new eligible decisions — worst-first, bounded by the cap,
+  // counting what the game ALREADY keeps (grandfathered exercises included)
+  const additions = [...freshById.values()]
+    .sort((a, b) => b.cpl - a.cpl)
+    .slice(0, Math.max(0, MAX_PER_GAME - reconciled.length));
+  const exercises = [...state.exercises.filter((x) => x.gameId !== record.id), ...reconciled, ...additions];
+  const purgedIds = new Set([...removedIds, ...changedIds]);
+  const session = purgeSessionIds(state.session, purgedIds, exercises);
+  return {
+    state: { ...state, exercises, session, lastHarvestAt: now },
+    added: additions.length,
+    removed: removedIds.length,
+    updated,
+    changed: changedIds.length,
+    rejected: false,
+  };
+}
+
+/**
+ * Harvest every completed game that HAS a review cache. Each verified game
+ * goes through the shared reconciliation contract: unchanged decisions keep
+ * their SR progress, refreshed reports update metadata, changed answers
+ * reset, and no-longer-eligible exercises leave.
  */
 export function harvestAll(profile: { games: GameRecord[] }, state: MistakeLabState, now: number): HarvestResult {
-  const byId = new Map(state.exercises.map((x) => [x.id, x]));
+  let acc = state;
   let added = 0;
+  let updated = 0;
+  let changed = 0;
+  let removed = 0;
   let gamesScanned = 0;
   let gamesRejected = 0;
   for (const record of profile.games) {
@@ -304,36 +477,32 @@ export function harvestAll(profile: { games: GameRecord[] }, state: MistakeLabSt
     // a PRESENT cache counts as scanned even when malformed: the sync note
     // must be able to name it as unusable instead of "no reviewed games"
     gamesScanned += 1;
-    if (!Array.isArray(report.reviews) || !Array.isArray(report.evals)) {
-      gamesRejected += 1; // malformed cache — skipped below by the type guard
+    if (!Array.isArray((report as { reviews?: unknown }).reviews) || !Array.isArray((report as { evals?: unknown }).evals)) {
+      gamesRejected += 1; // malformed cache — reconciliation refuses it below
       continue;
     }
-    let harvest: GameHarvest;
-    try {
-      harvest = harvestFromGame(record, report, now);
-    } catch {
+    const res = reconcileGame(acc, record, report, now);
+    if (res.rejected) {
       gamesRejected += 1;
       continue; // a damaged cache never blocks the remaining games
     }
-    if (harvest.status === 'rejected') {
-      gamesRejected += 1;
-      continue;
-    }
-    for (const ex of harvest.exercises) {
-      if (!byId.has(ex.id)) {
-        byId.set(ex.id, ex);
-        added += 1;
-      }
-    }
+    acc = res.state;
+    added += res.added;
+    updated += res.updated;
+    changed += res.changed;
+    removed += res.removed;
   }
   // reconcile: exercises whose source game no longer exists (deleted game,
   // profile reset) leave the lab — with their session references
   const liveIds = new Set(profile.games.map((g) => g.id));
-  const exercises = [...byId.values()].filter((x) => liveIds.has(x.gameId));
-  const session = sanitizeSession(state.session, exercises);
+  const exercises = acc.exercises.filter((x) => liveIds.has(x.gameId));
+  const session = sanitizeSession(acc.session, exercises);
   return {
-    state: { version: 1, exercises, session, lastHarvestAt: now },
+    state: { ...acc, exercises, session, lastHarvestAt: now },
     added,
+    updated,
+    changed,
+    removed,
     gamesScanned,
     gamesRejected,
   };
@@ -432,23 +601,12 @@ export function purgeGame(state: MistakeLabState, gameId: string): MistakeLabSta
   return { ...state, exercises, session: sanitizeSession(state.session, exercises) };
 }
 
-/** Merge ONE game's harvested exercises into the lab WITHOUT orphan
-    reconciliation — used by Review's single-game send, which must never
-    touch exercises belonging to other games. Pure. */
-export function sendGameToLab(
-  state: MistakeLabState,
-  harvested: LabExercise[],
-  now: number,
-): { state: MistakeLabState; added: number } {
-  const byId = new Map(state.exercises.map((x) => [x.id, x]));
-  let added = 0;
-  for (const ex of harvested) {
-    if (!byId.has(ex.id)) {
-      byId.set(ex.id, ex);
-      added += 1;
-    }
-  }
-  return { state: { ...state, exercises: [...byId.values()], lastHarvestAt: now }, added };
+/** Review's "Send mistakes to the Lab" — the SAME shared reconciliation
+    contract as Sync (reconcileGame), scoped to ONE game so other games'
+    exercises are never touched. Takes the record + its cached report and
+    returns the reconciled lab. */
+export function sendGameToLab(state: MistakeLabState, record: GameRecord, report: GameReport, now: number): ReconcileResult {
+  return reconcileGame(state, record, report, now);
 }
 
 /** Clear the whole lab (profile reset). */
@@ -476,13 +634,42 @@ export function promotionPieceFor(bestSan: string): 'q' | 'r' | 'b' | 'n' {
   return ({ N: 'n', B: 'b', R: 'r', Q: 'q' } as Record<string, 'q' | 'r' | 'b' | 'n'>)[m[1]] ?? 'q';
 }
 
-/** outcome -> SR grade (honest: assistance and retries are never a full success) */
+/** outcome -> SR grade (HONEST MILESTONE POLICY): only a clean recall is a
+    full success. An assisted solve or a solve-after-wrong schedules the
+    exercise back as 'again' — the interval resets, so neither can ever
+    accumulate toward mastery. The shared scheduleSr algorithm itself is
+    untouched (other training modules keep their own mappings). */
 export function outcomeToGrade(outcome: LabOutcome): SrGrade {
-  return outcome === 'clean' ? 'good' : 'hard';
+  return outcome === 'clean' ? 'good' : 'again';
 }
 
+/** Mastery is EARNED twice over: the interval must have grown past the
+    threshold AND the most recent result must be a clean recall. An
+    exercise repeatedly answered through Reveal (or after retries) keeps
+    resetting to interval 0 / lastResult 'again' and can never master. */
 export function isMastered(exercise: LabExercise): boolean {
-  return exercise.sr.interval >= MASTERED_INTERVAL_DAYS;
+  return exercise.sr.interval >= MASTERED_INTERVAL_DAYS && exercise.sr.lastResult === 'good';
+}
+
+/** A meaningful hint derived from the VERIFIED engine move: it names the
+    moving piece and its starting square WITHOUT revealing the destination
+    (or the full answer) — real information, which is exactly why using it
+    honestly marks the attempt assisted. */
+export function hintFor(exercise: LabExercise): string {
+  let from = '';
+  try {
+    const attempted = new Chess(exercise.fenBefore).move(exercise.bestSan);
+    if (attempted) from = attempted.from;
+  } catch {
+    // unreachable for a validated exercise (isUsableLabExercise proved the
+    // answer legal + canonical); the fallback below still reads sensibly
+  }
+  const piece = /^[KQRBN]/.test(exercise.bestSan)
+    ? ({ K: 'king', Q: 'queen', R: 'rook', B: 'bishop', N: 'knight' } as Record<string, string>)[exercise.bestSan[0]]
+    : 'pawn';
+  return from
+    ? `The better move starts with your ${piece} on ${from} — find its best destination.`
+    : `The better move is with your ${piece}.`;
 }
 
 export function isDue(exercise: LabExercise, now: number): boolean {

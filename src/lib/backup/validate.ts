@@ -318,6 +318,52 @@ const validatePractice: SectionValidator = (v) => {
   });
 };
 
+/** the lab's critical classifications only (CRITICAL_CLASSES) */
+const LAB_CLASSES = new Set(['inaccuracy', 'mistake', 'miss', 'blunder']);
+
+const validateMistakeLab: SectionValidator = (v) => {
+  if (!isPlainObject(v)) fail('mistakeLab', 'not an object');
+  if (v.version !== 1) fail('mistakeLab', `unsupported lab schema version ${String(v.version)}`);
+  if (v.gen !== undefined && (!isNum(v.gen) || (v.gen as number) < 0)) fail('mistakeLab', 'malformed generation counter');
+  if (!Array.isArray(v.exercises)) fail('mistakeLab', 'exercises is not a list');
+  (v.exercises as unknown[]).forEach((ex, i) => {
+    if (!isPlainObject(ex)) fail('mistakeLab', `exercise #${i} is not an object`);
+    if (!isId(ex.id) || !isId(ex.gameId)) fail('mistakeLab', `exercise #${i}: bad id`);
+    if (ex.side !== 'w' && ex.side !== 'b') fail('mistakeLab', `exercise ${String(ex.id)}: bad side`);
+    if (!legalFen(ex.fenBefore)) fail('mistakeLab', `exercise ${String(ex.id)}: illegal FEN`);
+    if (typeof ex.playedSan !== 'string' || ex.playedSan.length === 0) fail('mistakeLab', `exercise ${String(ex.id)}: bad playedSan`);
+    if (typeof ex.bestSan !== 'string' || ex.bestSan.length === 0) fail('mistakeLab', `exercise ${String(ex.id)}: bad bestSan`);
+    if (!isNum(ex.cpl) || (ex.cpl as number) < 0) fail('mistakeLab', `exercise ${String(ex.id)}: bad cpl`);
+    if (!LAB_CLASSES.has(String(ex.classification))) fail('mistakeLab', `exercise ${String(ex.id)}: unknown classification`);
+    // chess-aware + canonical: exact-SAN grading makes a legal-but-spelled-
+    // differently answer unsolvable — the same contract the app enforces
+    // (the chess work stays INSIDE the try; the fail() must be OUTSIDE it —
+    // fail() itself throws and its own catch would swallow the reason)
+    let answerOk = false;
+    try {
+      const g = new Chess(String(ex.fenBefore));
+      const mv = g.move(String(ex.bestSan));
+      answerOk = !!mv && mv.san === ex.bestSan;
+    } catch {
+      answerOk = false;
+    }
+    if (!answerOk) fail('mistakeLab', `exercise ${String(ex.id)}: unplayable or noncanonical answer`);
+    if (ex.sr !== undefined && (!isPlainObject(ex.sr) || !isNum((ex.sr as Record<string, unknown>).due))) {
+      fail('mistakeLab', `exercise ${String(ex.id)}: malformed SR record`);
+    }
+  });
+  if (v.session !== undefined && v.session !== null) {
+    if (!isPlainObject(v.session)) fail('mistakeLab', 'session is not an object');
+    if (!Array.isArray(v.session.queue)) fail('mistakeLab', 'session queue is not a list');
+    (v.session.queue as unknown[]).forEach((id, i) => {
+      if (typeof id !== 'string') fail('mistakeLab', `session queue #${i} is not an id`);
+    });
+    if (v.session.index !== undefined && !isNum(v.session.index)) fail('mistakeLab', 'session index is not a number');
+    if (v.session.results !== undefined && !Array.isArray(v.session.results)) fail('mistakeLab', 'session results is not a list');
+    if (v.session.flags !== undefined && !isPlainObject(v.session.flags)) fail('mistakeLab', 'session flags is not a map');
+  }
+};
+
 const validateLibrary: SectionValidator = (v) => {
   if (!isPlainObject(v)) fail('library', 'not an object');
   if (v.tags !== undefined && !isPlainObject(v.tags)) fail('library', 'tags is not a map');
@@ -390,6 +436,7 @@ const SECTION_VALIDATORS: Partial<Record<string, SectionValidator>> = {
   training: validateTraining,
   practice: validatePractice,
   library: validateLibrary,
+  mistakeLab: validateMistakeLab,
   reviews: validateReviews,
   activeGame: validateActiveGame,
   lastConfig: validateLastConfig,

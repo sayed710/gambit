@@ -92,7 +92,7 @@ describe('MistakeLab page', () => {
     expect(screen.getByText('Nf3')).toBeTruthy();
   });
 
-  it('a full session: start, solve the position on the board, finish — persisted', async () => {
+  it('a full session: start, solve, the RESOLVED view, Continue, summary — persisted', async () => {
     seedProfile();
     localStorage.setItem('gambit.review.g1', JSON.stringify(reviewReport()));
     harness();
@@ -101,8 +101,7 @@ describe('MistakeLab page', () => {
     // the runner presents the REAL decision context
     expect(screen.getByText(/you played/)).toBeTruthy();
     expect(screen.getAllByText('Qh5').length).toBeGreaterThan(0);
-    // solve it: g1 -> f3 is the engine's move (Nf3). A one-exercise queue
-    // lands straight on the summary — the solving click IS the session end.
+    // solve it: g1 -> f3 is the engine's move (Nf3)
     const g1 = document.querySelector('[data-square="g1"]') as HTMLElement | null;
     const f3 = document.querySelector('[data-square="f3"]') as HTMLElement | null;
     expect(g1).toBeTruthy();
@@ -110,12 +109,23 @@ describe('MistakeLab page', () => {
     if (!g1 || !f3) throw new Error('board squares missing');
     fireEvent.click(g1);
     fireEvent.click(f3);
-    await waitFor(() => expect(screen.getByText('Session complete')).toBeTruthy());
+    // the resolved exercise STAYS VISIBLE (outcome + correct move) — the
+    // session does not silently jump to the summary
+    await waitFor(() => expect(screen.getByText('Resolved')).toBeTruthy());
     expect(screen.getByText('clean solve')).toBeTruthy();
+    expect(screen.getByText(/The engine's move was/)).toBeTruthy();
+    expect(screen.getAllByText('Nf3').length).toBeGreaterThan(0);
+    // the outcome was recorded ATOMICALLY already (exactly one SR attempt)
+    const mid = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+    expect(mid.exercises[0].attempts).toBe(1);
+    expect(mid.exercises[0].solved).toBe(1);
+    // Continue is a REAL handler: it clears the presentation only
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(screen.getByText('Session complete')).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
     const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
     expect(stored.session).toBeNull();
-    expect(stored.exercises[0].attempts).toBe(1);
+    expect(stored.exercises[0].attempts).toBe(1); // still exactly one — no duplicate SR update
     expect(stored.exercises[0].solved).toBe(1);
   });
 
@@ -182,10 +192,16 @@ describe('MistakeLab page', () => {
     const f3 = document.querySelector('[data-square="f3"]') as HTMLElement | null;
     fireEvent.click(g1 as HTMLElement);
     fireEvent.click(f3 as HTMLElement);
-    await waitFor(() => expect(screen.getByText('Session complete')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Resolved')).toBeTruthy());
     // 'after-wrong', NOT 'clean solve' — the persisted flag survived
     expect(screen.queryByText('clean solve')).toBeNull();
     expect(screen.getByText(/solved after retries/)).toBeTruthy();
+    // the honest policy: an after-wrong solve resets the schedule ('again')
+    const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+    expect(stored.exercises[0].sr.lastResult).toBe('again');
+    expect(stored.exercises[0].sr.interval).toBe(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(screen.getByText('Session complete')).toBeTruthy());
   });
 
   it('the answer column is HIDDEN for queued exercises during a session', () => {
@@ -228,6 +244,82 @@ describe('MistakeLab page', () => {
     expect(screen.getByText(/vs \? · move 1\./)).toBeTruthy();
   });
 
+  it('an INTERMEDIATE exercise resolves in place: Continue advances to the next exercise', async () => {
+    seedProfile();
+    localStorage.setItem('gambit.review.g1', JSON.stringify(reviewReport()));
+    const exercise = labExerciseFixture();
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({
+        version: 1,
+        exercises: [exercise, { ...exercise, id: 'g1:9', ply: 9 }],
+        session: { queue: ['g1:2', 'g1:9'], index: 0, startedAt: 1, results: [], flags: {} },
+        lastHarvestAt: 1,
+      }),
+    );
+    harness();
+    expect(screen.getByText(/exercise 1 of 2/)).toBeTruthy();
+    fireEvent.click(document.querySelector('[data-square="g1"]') as HTMLElement);
+    fireEvent.click(document.querySelector('[data-square="f3"]') as HTMLElement);
+    await waitFor(() => expect(screen.getByText('Resolved')).toBeTruthy());
+    expect(screen.getByText('clean solve')).toBeTruthy();
+    // outcome recorded, cursor ALREADY advanced (atomic) — the exercise
+    // counter behind the resolved view moved on
+    const mid = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+    expect(mid.session.index).toBe(1);
+    expect(mid.session.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    // the NEXT exercise mounts only after Continue — never a remount race
+    await waitFor(() => expect(screen.getByText(/exercise 2 of 2/)).toBeTruthy());
+    // no duplicate SR update happened across the transition
+    const after = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+    expect(after.exercises.find((x: { id: string }) => x.id === 'g1:2').attempts).toBe(1);
+  });
+
+  it('the hint names the moving PIECE and its starting square, never the destination', () => {
+    const exercise = labExerciseFixture(); // best Nf3 from the e4/e5 position
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({
+        version: 1,
+        exercises: [exercise],
+        session: { queue: ['g1:2'], index: 0, startedAt: 1, results: [], flags: {} },
+        lastHarvestAt: 1,
+      }),
+    );
+    harness();
+    fireEvent.click(screen.getByRole('button', { name: 'Hint' }));
+    // (GameBoard also renders an aria-live region — match by text, not role)
+    const hint = screen.getByText(/better move starts/).textContent ?? '';
+    expect(hint).toContain('knight');
+    expect(hint).toContain('g1'); // the FROM square — real information
+    expect(hint).not.toContain('f3'); // the destination is NOT leaked
+    expect(hint).not.toContain('Nf3');
+  });
+
+  it('a storage event from ANOTHER tab refreshes the page state (UI freshness)', async () => {
+    const exercise = labExerciseFixture();
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({ version: 1, exercises: [exercise], session: null, lastHarvestAt: 1 }),
+    );
+    harness();
+    expect(screen.getByText('Exercises: 1')).toBeTruthy();
+    // "tab B" writes a second exercise directly to storage
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({
+        version: 1,
+        exercises: [exercise, { ...exercise, id: 'g1:9', ply: 9 }],
+        session: null,
+        lastHarvestAt: 2,
+      }),
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: 'gambit.mistakeLab.v1', storageArea: localStorage }));
+    // the stale tab's UI picks up the newer durable state (async re-render)
+    await waitFor(() => expect(screen.getByText('Exercises: 2')).toBeTruthy());
+  });
+
   it('a verified UNDERPROMOTION answer is playable (the piece follows the answer)', async () => {
     seedProfile();
     // a real promotion position: white pawn g7, kings apart; g8=N is legal
@@ -261,10 +353,12 @@ describe('MistakeLab page', () => {
     harness();
     fireEvent.click(document.querySelector('[data-square="g7"]') as HTMLElement);
     fireEvent.click(document.querySelector('[data-square="g8"]') as HTMLElement);
-    await waitFor(() => expect(screen.getByText('Session complete')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Resolved')).toBeTruthy());
     // the queen move would be WRONG here (g8=Q+ ≠ g8=N) — a clean solve
     // proves the runner entered the knight as the verified answer demands
     expect(screen.getByText('clean solve')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(screen.getByText('Session complete')).toBeTruthy());
   });
 });
 

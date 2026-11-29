@@ -22,6 +22,7 @@ export const SECTION_KEYS = {
   training: 'gambit.training.v1',
   practice: 'gambit.practice.v1',
   library: 'gambit.library.v1',
+  mistakeLab: 'gambit.mistakeLab.v1',
 } as const;
 
 export type SingletonSection = keyof typeof SECTION_KEYS;
@@ -47,6 +48,7 @@ export const ALL_SECTIONS: SectionName[] = [
   'training',
   'practice',
   'library',
+  'mistakeLab',
   'reviews',
   'activeGame',
   'lastConfig',
@@ -84,6 +86,8 @@ export interface BackupEnvelope {
     training?: unknown;
     practice?: unknown;
     library?: unknown;
+    /** Mistake Lab: exercises + SR schedules + a resumable session (raw) */
+    mistakeLab?: unknown;
     /** gameId -> GameReport (raw) */
     reviews?: Record<string, unknown>;
     activeGame?: unknown;

@@ -953,3 +953,181 @@ describe('persona fields in backups (engine-personas wave)', () => {
     expect(() => parseBackupText(buildBackup().text)).not.toThrow();
   });
 });
+
+describe('mistake lab backup integration', () => {
+  function labExercise(id: string, gameId: string) {
+    return {
+      id,
+      gameId,
+      opponent: 'Engine',
+      playedAt: 1792000000000,
+      ply: Number(id.split(':')[1] ?? 2),
+      fenBefore: 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2',
+      side: 'w',
+      playedSan: 'Qh5',
+      bestSan: 'Nf3',
+      classification: 'blunder',
+      cpl: 320,
+      createdAt: 1792000000000,
+      attempts: 3,
+      solved: 2,
+      lastPracticed: 1792000100000,
+      sr: { due: 1792900100000, interval: 7, reps: 3, ease: 2.6, lapses: 0, lastResult: 'good' },
+    };
+  }
+
+  function seedLab(withSession = true) {
+    const lab: Record<string, unknown> = {
+      version: 1,
+      gen: 5,
+      exercises: [labExercise('g1:2', 'g1'), { ...labExercise('g2:4', 'g2'), bestSan: 'Bc4', cpl: 150, classification: 'mistake' }],
+      lastHarvestAt: 1792000200000,
+    };
+    if (withSession) {
+      lab.session = {
+        queue: ['g1:2', 'g2:4'],
+        index: 1,
+        startedAt: 1792000000000,
+        results: [{ id: 'g1:2', outcome: 'clean' }],
+        flags: { 'g2:4': { assisted: false, firstTry: false } },
+      };
+    }
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(lab));
+    return lab;
+  }
+
+  it('EXPORT carries the lab section and counts its exercises', () => {
+    seedLab();
+    const b = buildBackup({ now: new Date('2026-11-29T10:00:00Z') });
+    expect(b.envelope.sections.mistakeLab).toBeTruthy();
+    expect(b.envelope.integrity.sectionCounts.mistakeLab).toBe(2); // exercises, not wrapper keys
+    expect(() => parseBackupText(b.text)).not.toThrow();
+  });
+
+  it('REPLACE restore recovers the lab across devices (exercises, SR, resumable session) with a monotonic gen', () => {
+    const lab = seedLab();
+    const text = buildBackup().text;
+    localStorage.clear(); // a fresh "device"
+    restoreReplace(parseBackupText(text));
+    const restored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!);
+    expect(restored.exercises).toHaveLength(2);
+    expect(restored.exercises[0].sr).toMatchObject({ interval: 7, lastResult: 'good' }); // SR progress survives
+    expect(restored.session).toMatchObject({ queue: ['g1:2', 'g2:4'], index: 1 }); // resumable session survives
+    expect(restored.lastHarvestAt).toBe(lab.lastHarvestAt);
+    // the generation is infrastructure: it must be bumped past the pre-restore
+    // disk state (absent here → 0) so stale holders can never slip past the
+    // concurrency check
+    expect(restored.gen).toBeGreaterThan(lab.gen === 0 ? 0 : 0);
+    expect(restored.gen).toBeGreaterThanOrEqual(1);
+  });
+
+  it('REPLACE with an OLDER backup (no lab section) removes the lab — documented replace semantics', () => {
+    seedLab();
+    localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1000, games: [] }));
+    const text = buildBackup().text; // no mistakeLab key was seeded via the backup path — profile only + absent lab
+    const parsed = JSON.parse(text);
+    delete parsed.sections.mistakeLab; // simulate a pre-lab backup
+    const resealed = reseal(parsed);
+    restoreReplace(parseBackupText(resealed));
+    expect(localStorage.getItem('gambit.mistakeLab.v1')).toBeNull(); // pruned, not stale-kept
+  });
+
+  it('MERGE with an OLDER backup (no lab section) keeps the current lab untouched', () => {
+    const lab = seedLab();
+    localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1000, games: [] }));
+    const text = buildBackup().text;
+    const parsed = JSON.parse(text);
+    delete parsed.sections.mistakeLab;
+    restoreMerge(parseBackupText(reseal(parsed)));
+    expect(JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!)).toEqual(lab); // byte-identical
+  });
+
+  it('MERGE unions exercises by id, existing-wins on SR, and keeps the device-local session', () => {
+    const current = seedLab(); // has g1:2 (interval 7) + g2:4 + an active session
+    const incoming: Record<string, unknown> = {
+      version: 1,
+      gen: 2,
+      exercises: [
+        { ...labExercise('g1:2', 'g1'), attempts: 99, sr: { due: 1, interval: 1, reps: 1, ease: 2, lapses: 9, lastResult: 'again' } }, // conflicting id — current wins
+        labExercise('g3:6', 'g3'), // genuinely new — added
+      ],
+      session: { queue: ['g3:6'], index: 0, startedAt: 5, results: [], flags: {} },
+      lastHarvestAt: 999,
+    };
+    localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1000, games: [] }));
+    const text = buildBackup().text;
+    const parsed = JSON.parse(text);
+    parsed.sections.mistakeLab = incoming;
+    restoreMerge(parseBackupText(reseal(parsed)));
+    const merged = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!);
+    expect(merged.exercises).toHaveLength(3); // 2 current + 1 new
+    const kept = merged.exercises.find((x: { id: string }) => x.id === 'g1:2');
+    expect(kept.attempts).toBe(3); // CURRENT SR history wins — never overwritten or summed
+    expect(kept.sr.interval).toBe(7);
+    expect(merged.exercises.find((x: { id: string }) => x.id === 'g3:6')).toBeTruthy();
+    expect(merged.session).toEqual(current.session); // device-local session kept
+    expect(merged.lastHarvestAt).toBe(1792000200000); // max(current, incoming) — the current marker is fresher
+    expect(merged.gen as number).toBeGreaterThan(current.gen as number); // monotonic across restores
+  });
+
+  it('MERGE seeds the resumable session on a device whose lab has none', () => {
+    const lab = seedLab(false); // no session locally
+    const incoming: Record<string, unknown> = {
+      version: 1,
+      gen: 1,
+      exercises: [labExercise('g1:2', 'g1')],
+      session: { queue: ['g1:2'], index: 0, startedAt: 7, results: [], flags: {} },
+      lastHarvestAt: 5,
+    };
+    localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1000, games: [] }));
+    const text = buildBackup().text;
+    const parsed = JSON.parse(text);
+    parsed.sections.mistakeLab = incoming;
+    restoreMerge(parseBackupText(reseal(parsed)));
+    const merged = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!);
+    expect(merged.session).toMatchObject({ queue: ['g1:2'], startedAt: 7 }); // seeded
+    expect(merged.gen as number).toBeGreaterThan(lab.gen as number);
+  });
+
+  it('VALIDATION rejects a lab section with a noncanonical or unplayable answer', () => {
+    seedLab();
+    // a legal-but-NONCANONICAL answer (canonical SAN is 'Re8#'): exact-SAN
+    // grading would make it unsolvable — the backup refuses it
+    const bad = JSON.parse(buildBackup().text);
+    const ex = bad.sections.mistakeLab.exercises[0] as { fenBefore: string; bestSan: string };
+    ex.fenBefore = '6k1/5ppp/8/8/8/8/8/4R2K w - - 0 1';
+    ex.bestSan = 'Re8';
+    expect(() => parseBackupText(reseal(bad))).toThrowError(/noncanonical answer/);
+    const bad2 = JSON.parse(buildBackup().text);
+    (bad2.sections.mistakeLab.exercises[0] as { classification: string }).classification = 'hacked-class';
+    expect(() => parseBackupText(reseal(bad2))).toThrowError(/unknown classification/);
+  });
+
+  it('a FAILED restore rolls the lab back byte-exact (recovery snapshots cover it)', () => {
+    seedLab();
+    const before = localStorage.getItem('gambit.mistakeLab.v1');
+    localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1000, games: [] }));
+    const text = buildBackup().text;
+
+    const realSet = Storage.prototype.setItem;
+    let labWrites = 0;
+    Storage.prototype.setItem = function (key: string, value: string) {
+      // the fault hits the LAB's own write ONCE (the restore attempt) — the
+      // rollback's reinstatement of the pre-restore lab must go THROUGH
+      if (key === 'gambit.mistakeLab.v1') {
+        labWrites += 1;
+        if (labWrites === 1) {
+          throw new DOMException('quota exceeded', 'QuotaExceededError');
+        }
+      }
+      return realSet.call(this, key, value);
+    };
+    try {
+      expect(() => restoreReplace(parseBackupText(text))).toThrowError(/quota|rolled back/);
+    } finally {
+      Storage.prototype.setItem = realSet;
+    }
+    // the lab came back exactly as it was before the failed restore
+    expect(localStorage.getItem('gambit.mistakeLab.v1')).toBe(before);
+  });
+});
