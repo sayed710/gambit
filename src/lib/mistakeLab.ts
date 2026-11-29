@@ -130,27 +130,36 @@ function normalizeState(raw: unknown): MistakeLabState {
   if (!raw || typeof raw !== 'object') return emptyLabState();
   const state = raw as Partial<MistakeLabState>;
   if (!Array.isArray(state.exercises)) return emptyLabState();
+  // a progress counter is a finite NON-NEGATIVE INTEGER — anything else
+  // (fractional, negative, non-numeric) is corrupt and reads as zero
+  const counter = (n: unknown): number =>
+    typeof n === 'number' && Number.isFinite(n) && Number.isInteger(n) && n >= 0 ? n : 0;
   const exercises = state.exercises
     .filter(isUsableLabExercise)
-    .map((x) => ({
-      ...x,
-      // THE normalization boundary for every rendered or arithmetically
-      // consumed field: the UI interpolates opponent and ply directly
-      // (`vs {opponent} · move {floor(ply/2)+1}`), so a malformed
-      // object/array value here would throw "Objects are not valid as a
-      // React child" or render NaN. Non-essential fields are safely
-      // normalized (the exercise survives); only ESSENTIAL fields
-      // (identity, position, answer) quarantine via isUsableLabExercise.
-      opponent: typeof x.opponent === 'string' ? x.opponent : '',
-      ply: typeof x.ply === 'number' && Number.isInteger(x.ply) && x.ply >= 0 ? x.ply : 0,
-      playedAt: typeof x.playedAt === 'number' && Number.isFinite(x.playedAt) ? x.playedAt : 0,
-      createdAt: typeof x.createdAt === 'number' && Number.isFinite(x.createdAt) ? x.createdAt : 0,
-      attempts: typeof x.attempts === 'number' ? x.attempts : 0,
-      solved: typeof x.solved === 'number' ? x.solved : 0,
-      lastPracticed: typeof x.lastPracticed === 'number' ? x.lastPracticed : null,
-      // an unreadable schedule means "unknown, treat as due now" — honest
-      sr: normalizeSrRecord(x.sr) ?? freshSrRecord(0),
-    }));
+    .map((x) => {
+      const attempts = counter(x.attempts);
+      return {
+        ...x,
+        // THE normalization boundary for every rendered or arithmetically
+        // consumed field: the UI interpolates opponent and ply directly
+        // (`vs {opponent} · move {floor(ply/2)+1}`), so a malformed
+        // object/array value here would throw "Objects are not valid as a
+        // React child" or render NaN. Non-essential fields are safely
+        // normalized (the exercise survives); only ESSENTIAL fields
+        // (identity, position, answer) quarantine via isUsableLabExercise.
+        opponent: typeof x.opponent === 'string' ? x.opponent : '',
+        ply: typeof x.ply === 'number' && Number.isInteger(x.ply) && x.ply >= 0 ? x.ply : 0,
+        playedAt: typeof x.playedAt === 'number' && Number.isFinite(x.playedAt) ? x.playedAt : 0,
+        createdAt: typeof x.createdAt === 'number' && Number.isFinite(x.createdAt) ? x.createdAt : 0,
+        attempts,
+        // solved can never exceed attempts — a corrupted claim is capped at
+        // the (repaired) attempt count, never allowed to stand alone
+        solved: Math.min(counter(x.solved), attempts),
+        lastPracticed: typeof x.lastPracticed === 'number' ? x.lastPracticed : null,
+        // an unreadable schedule means "unknown, treat as due now" — honest
+        sr: normalizeSrRecord(x.sr) ?? freshSrRecord(0),
+      };
+    });
   // the session object survives when its QUEUE is an array; the cursor
   // itself is validated (and recovered) by sanitizeSession below
   const session =

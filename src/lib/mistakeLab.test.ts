@@ -448,6 +448,44 @@ describe('sessions (resumable)', () => {
     expect(fixed.fenBefore).toBe(good.fenBefore);
   });
 
+  it('ADVERSARIAL: malformed progress COUNTERS are repaired (finite non-negative integers, solved<=attempts)', () => {
+    const { rec, report } = gameWithMistake();
+    const [good] = harvestFromGame(rec, report, NOW).exercises;
+    const healthy: LabExercise = { ...good, id: 'healthy', attempts: 4, solved: 2 };
+    const fractional: LabExercise = { ...good, id: 'fractional', attempts: 2.5, solved: 1.5 };
+    const negative: LabExercise = { ...good, id: 'negative', attempts: -3, solved: -1 };
+    const impossible: LabExercise = { ...good, id: 'impossible', attempts: 2, solved: 5 }; // solved > attempts
+    const solvedAlone: LabExercise = { ...good, id: 'solved-alone', attempts: 'many' as unknown as number, solved: 3 };
+    const state: MistakeLabState = {
+      ...emptyLabState(),
+      exercises: [healthy, fractional, negative, impossible, solvedAlone],
+    };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(state));
+    const loaded = loadLab();
+    const byId = Object.fromEntries(loaded.exercises.map((x) => [x.id, x]));
+    // healthy progress passes through UNTOUCHED
+    expect(byId.healthy.attempts).toBe(4);
+    expect(byId.healthy.solved).toBe(2);
+    // fractional counters are corrupt: repaired to zero (never truncated)
+    expect(byId.fractional.attempts).toBe(0);
+    expect(byId.fractional.solved).toBe(0);
+    // negative counters are corrupt: repaired to zero
+    expect(byId.negative.attempts).toBe(0);
+    expect(byId.negative.solved).toBe(0);
+    // an impossible solved>attempts claim is CAPPED at the attempt count
+    expect(byId.impossible.attempts).toBe(2);
+    expect(byId.impossible.solved).toBe(2);
+    // a solved count cannot stand on unusable attempts
+    expect(byId['solved-alone'].attempts).toBe(0);
+    expect(byId['solved-alone'].solved).toBe(0);
+    // the contract holds for EVERY loaded exercise
+    for (const x of loaded.exercises) {
+      expect(Number.isInteger(x.attempts) && x.attempts >= 0).toBe(true);
+      expect(Number.isInteger(x.solved) && x.solved >= 0).toBe(true);
+      expect(x.solved).toBeLessThanOrEqual(x.attempts);
+    }
+  });
+
   it('ADVERSARIAL: a FRACTIONAL cursor is recovered honestly (no deadlock, no fake completion)', () => {
     const state = stateWith(['a', 'b', 'c']);
     const corrupted = {
