@@ -211,52 +211,57 @@ function diskGen(): number {
     REAL cross-tab write coordination. localStorage alone cannot serialize
     writers (check-then-write is not atomic across tabs), so every lab
     mutation runs inside a Web Locks API mutex on the lab key: a second
-    tab's conflicting mutation WAITS instead of interleaving. Where the API
-    is unavailable (older browsers, jsdom) the fallback is the generation
-    check — best-effort, and NOT silent: it announces itself once.
+    tab's conflicting mutation WAITS instead of interleaving.
+
+    FAIL-CLOSED: where the Lock Manager is missing (older browsers) or
+    refuses the request, NO durable mutation runs unlocked — an
+    unavailable lock must never silently reintroduce the exact race the
+    mutex exists to prevent. Callers preserve existing data, surface the
+    actionable error through the persist-status banner, and read-only
+    paths (loading, export) stay available.
     ------------------------------------------------------------------ */
 const LAB_LOCK_NAME = 'gambit.mistakeLab.v1';
-let warnedNoLocks = false;
 
 interface LockManagerLike {
   request<R>(name: string, callback: () => R | Promise<R>): Promise<R>;
+}
+
+/** Raised (and reported to the persist-status banner) when safe
+    coordination cannot be established: the mutation did NOT run and the
+    existing data is untouched. */
+export class LabLockUnavailableError extends Error {
+  constructor() {
+    super('Safe concurrent editing is unavailable in this browser, so this change was NOT saved to protect your data. Use a current browser to make lab changes.');
+    this.name = 'LabLockUnavailableError';
+  }
 }
 
 export function webLocksAvailable(): boolean {
   return typeof navigator !== 'undefined' && !!(navigator as Navigator & { locks?: LockManagerLike }).locks;
 }
 
-/** Run `fn` while holding the lab's cross-tab mutex. Never rejects because
-    of the lock mechanism itself: if the Lock Manager is missing, or the
-    request fails BEFORE the callback started, the fallback runs `fn` under
-    the generation check with a one-time warning. An error thrown by `fn`
-    ITSELF propagates untouched — the callback must never be re-run
-    unlocked (a failed restore running twice is worse than failing once). */
+/** Run `fn` while holding the lab's cross-tab mutex — or FAIL CLOSED: an
+    unavailable/refused lock rejects with LabLockUnavailableError and `fn`
+    is NEVER executed unlocked. An error thrown by `fn` ITSELF propagates
+    untouched — the callback must never be re-run (a failed restore running
+    twice is worse than failing once). */
 export function withLabLock<T>(fn: () => T | Promise<T>): Promise<T> {
   const locks = (typeof navigator !== 'undefined' ? (navigator as Navigator & { locks?: LockManagerLike }).locks : undefined) as
     | LockManagerLike
     | undefined;
-  if (locks && typeof locks.request === 'function') {
-    let started = false;
-    return locks
-      .request(LAB_LOCK_NAME, () => {
-        started = true;
-        return fn();
-      })
-      .catch((lockError: unknown) => {
-        if (started) throw lockError; // the CALLBACK failed — propagate, never re-run
-        if (!warnedNoLocks) {
-          warnedNoLocks = true;
-          console.warn('Web Locks request failed — lab writes fall back to generation checks.', lockError);
-        }
-        return Promise.resolve(fn()); // the lock REQUEST failed before the callback ran
-      });
+  if (!locks || typeof locks.request !== 'function') {
+    return Promise.reject(new LabLockUnavailableError());
   }
-  if (!warnedNoLocks && typeof console !== 'undefined') {
-    warnedNoLocks = true;
-    console.warn('Web Locks API unavailable — lab writes fall back to generation checks (best-effort serialization).');
-  }
-  return Promise.resolve(fn());
+  let started = false;
+  return locks
+    .request(LAB_LOCK_NAME, () => {
+      started = true;
+      return fn();
+    })
+    .catch((lockError: unknown) => {
+      if (started) throw lockError; // the CALLBACK failed — propagate, never re-run
+      throw new LabLockUnavailableError(); // the request was refused — fail closed
+    });
 }
 
 /** Verified, generation-checked write (PR-A convention + cross-tab safety).
@@ -280,9 +285,19 @@ function saveLabUnlocked(state: MistakeLabState): { ok: boolean; state: MistakeL
 }
 
 /** Locked public write — for whole-state writers that computed their state
-    OUTSIDE a mutation (emergency/legacy paths). Prefer mutateLab. */
+    OUTSIDE a mutation (emergency/legacy paths). Prefer mutateLab. FAILS
+    CLOSED when the lock is unavailable: nothing is written, the existing
+    data stands, and the failure is surfaced through the persist banner. */
 export async function saveLab(state: MistakeLabState): Promise<{ ok: boolean; state: MistakeLabState }> {
-  return withLabLock(() => saveLabUnlocked(state));
+  try {
+    return await withLabLock(() => saveLabUnlocked(state));
+  } catch (e) {
+    if (e instanceof LabLockUnavailableError) {
+      reportPersistFailure('unavailable', `gambit.${MISTAKE_LAB_KEY}`, 'mistake lab', e.message);
+      return { ok: false, state: loadLab() };
+    }
+    throw e;
+  }
 }
 
 export interface MutateResult {
@@ -293,6 +308,9 @@ export interface MutateResult {
       present success to the user MUST require this flag. */
   committed: boolean;
   state: MistakeLabState;
+  /** why the mutation did not commit ('lock-unavailable' = fail-closed: the
+      Web Locks mutex could not be established, so NOTHING ran) */
+  reason?: 'lock-unavailable';
 }
 
 /** THE single write path for every lab mutation. The whole read → operation
@@ -301,22 +319,32 @@ export interface MutateResult {
     wrote) instead of racing a non-atomic check-then-write. The operation is
     applied to a freshly read state; a rejected save rebases (bounded
     retries). The returned `committed` flag distinguishes a genuinely
-    durable commit from a no-op. */
+    durable commit from a no-op. FAILS CLOSED when the lock cannot be
+    established: the operation never runs, the data stands, and the failure
+    is surfaced through the persist banner. */
 export async function mutateLab(operation: (state: MistakeLabState) => MistakeLabState): Promise<MutateResult> {
-  return withLabLock(async () => {
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      const current = loadLab();
-      const next = operation(current);
-      if (next === current) return { ok: true, committed: false, state: current }; // the op acted on nothing durable
-      // the generation is WRITE-PATH infrastructure: it is stamped from the
-      // freshly read state, so an operation may build a wholesale-new state
-      // (a profile reset, a restore) without knowing about generations
-      const res = saveLabUnlocked({ ...next, gen: current.gen });
-      if (res.ok) return { ok: true, committed: true, state: res.state };
+  try {
+    return await withLabLock(async () => {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const current = loadLab();
+        const next = operation(current);
+        if (next === current) return { ok: true, committed: false, state: current }; // the op acted on nothing durable
+        // the generation is WRITE-PATH infrastructure: it is stamped from the
+        // freshly read state, so an operation may build a wholesale-new state
+        // (a profile reset, a restore) without knowing about generations
+        const res = saveLabUnlocked({ ...next, gen: current.gen });
+        if (res.ok) return { ok: true, committed: true, state: res.state };
+      }
+      // safely rejected after bounded retries — the durable state stands
+      return { ok: false, committed: false, state: loadLab() };
+    });
+  } catch (e) {
+    if (e instanceof LabLockUnavailableError) {
+      reportPersistFailure('unavailable', `gambit.${MISTAKE_LAB_KEY}`, 'mistake lab', e.message);
+      return { ok: false, committed: false, state: loadLab(), reason: 'lock-unavailable' };
     }
-    // safely rejected after bounded retries — the durable state stands
-    return { ok: false, committed: false, state: loadLab() };
-  });
+    throw e;
+  }
 }
 
 /* ---------------- harvest ---------------- */
@@ -864,22 +892,31 @@ function guardAccepts(state: MistakeLabState, guard: CompletionGuard): boolean {
 
 /** Persist a mid-exercise event (wrong guess, hint, reveal) so a reload
     cannot reset the attempt's honesty flags. Pure. With a guard, a stale
-    board's flags cannot leak into a session it was never mounted for. */
+    board's flags cannot leak into a session it was never mounted for.
+    MONOTONIC: assisted only ever turns ON (a hint used is used), and
+    firstTry only ever turns OFF (a wrong guess happened) — a stale tab's
+    local view can never downgrade what another tab already recorded. */
 export function markFlags(
   state: MistakeLabState,
   id: string,
   patch: { assisted?: boolean; firstTry?: boolean },
-  guard?: { startedAt: number },
+  guard?: CompletionGuard,
 ): MistakeLabState {
   const session = state.session;
   if (!session) return state;
-  if (guard && session.startedAt !== guard.startedAt) return state; // a different (newer) session — do not touch
+  if (guard && !guardAccepts(state, guard)) return state; // session/current-exercise/content identity required
   const current = session.flags[id] ?? { assisted: false, firstTry: true };
   return {
     ...state,
     session: {
       ...session,
-      flags: { ...session.flags, [id]: { assisted: patch.assisted ?? current.assisted, firstTry: patch.firstTry ?? current.firstTry } },
+      flags: {
+        ...session.flags,
+        [id]: {
+          assisted: (patch.assisted ?? false) || current.assisted, // monotonic OR
+          firstTry: (patch.firstTry ?? true) && current.firstTry, // monotonic AND — once false, never true again
+        },
+      },
     },
   };
 }

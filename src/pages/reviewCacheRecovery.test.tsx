@@ -8,6 +8,7 @@ import { ToastProvider } from '../components/Toast';
 import { Chess } from 'chess.js';
 import type { GameRecord } from '../lib/types';
 import { CLASSIFICATION_META, type GameReport } from '../lib/review';
+import { installFakeLocks } from '../test-support/webLocks';
 
 /* ============================================================
    Review cache-recovery integration (Gambit 2.0 M1 quality gate).
@@ -119,6 +120,7 @@ function harness() {
 
 beforeEach(() => {
   localStorage.clear();
+  installFakeLocks(); // the Review send takes the lab lock — FAIL-CLOSED without one
   engineMock.evaluate.mockReset();
 });
 

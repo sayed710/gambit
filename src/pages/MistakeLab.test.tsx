@@ -8,6 +8,7 @@ import { ProfileProvider } from '../state/ProfileContext';
 import { ToastProvider } from '../components/Toast';
 import type { GameRecord } from '../lib/types';
 import { CLASSIFICATION_META, type GameReport } from '../lib/review';
+import { installFakeLocks, uninstallFakeLocks } from '../test-support/webLocks';
 
 /* The full harness the page expects (providers + router), against REAL
    localStorage — the lab store is verified-persisted data. */
@@ -67,9 +68,11 @@ function harness() {
 
 beforeEach(() => {
   localStorage.clear();
+  installFakeLocks(); // the lab write path FAILS CLOSED without a Lock Manager
 });
 
 afterEach(() => {
+  uninstallFakeLocks();
   cleanup();
 });
 
@@ -125,10 +128,12 @@ describe('MistakeLab page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
     await waitFor(() => expect(screen.getByText('Session complete')).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: 'Finish' }));
-    const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
-    expect(stored.session).toBeNull();
-    expect(stored.exercises[0].attempts).toBe(1); // still exactly one — no duplicate SR update
-    expect(stored.exercises[0].solved).toBe(1);
+    await waitFor(() => {
+      const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+      expect(stored.session).toBeNull(); // the Finish write is now async (locked)
+      expect(stored.exercises[0].attempts).toBe(1); // still exactly one — no duplicate SR update
+      expect(stored.exercises[0].solved).toBe(1);
+    });
   });
 
   it('an interrupted session resumes exactly where it stopped', async () => {
@@ -446,6 +451,62 @@ describe('MistakeLab page', () => {
     const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
     expect(stored.exercises.find((x: { id: string }) => x.id === 'g1:2').attempts).toBe(1); // only the other tab's outcome
     expect(stored.session.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]);
+  });
+
+
+  it('REGRESSION: a NEW session (same exercise) remounts the board — the fresh identity grades', async () => {
+    const exercise = labExerciseFixture();
+    const seed = {
+      version: 1,
+      exercises: [exercise, { ...exercise, id: 'g1:9', ply: 9 }],
+      session: { queue: ['g1:2', 'g1:9'], index: 0, startedAt: 1, results: [], flags: {} },
+      lastHarvestAt: 1,
+    };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(seed));
+    harness();
+    // another tab ABANDONS this session and starts a NEW one containing the
+    // same exercise (new session identity, same board position)
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({ ...seed, session: { ...seed.session, startedAt: 999_999, index: 0 } }),
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: 'gambit.mistakeLab.v1', storageArea: localStorage }));
+    await new Promise((r) => setTimeout(r, 50)); // let React flush the REMOUNT (fresh identity + refs)
+    // the runner REMOUNTED (fresh session identity): solving now grades INTO
+    // the new session — the stale board is not dead, and not misfiled either
+    fireEvent.click(document.querySelector('[data-square="g1"]') as HTMLElement);
+    fireEvent.click(document.querySelector('[data-square="f3"]') as HTMLElement);
+    await waitFor(() => expect(screen.getByText('Resolved')).toBeTruthy());
+    const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+    expect(stored.session.startedAt).toBe(999_999); // the NEW session
+    expect(stored.session.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]);
+  });
+
+  it('REGRESSION: reconciled CONTENT remounts the board — the old answer no longer grades', async () => {
+    const exercise = labExerciseFixture(); // best Nf3
+    const seed = {
+      version: 1,
+      exercises: [exercise],
+      session: { queue: ['g1:2'], index: 0, startedAt: 1, results: [], flags: {} },
+      lastHarvestAt: 1,
+    };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(seed));
+    harness();
+    // reconciliation replaces the verified answer under the same id
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({
+        ...seed,
+        exercises: [{ ...exercise, bestSan: 'Be2', fenBefore: exercise.fenBefore }],
+      }),
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: 'gambit.mistakeLab.v1', storageArea: localStorage }));
+    await new Promise((r) => setTimeout(r, 50)); // let React flush the REMOUNT (the reconciled exercise identity)
+    // the OLD move no longer grades as correct against the reconciled content
+    fireEvent.click(document.querySelector('[data-square="g1"]') as HTMLElement);
+    fireEvent.click(document.querySelector('[data-square="f3"]') as HTMLElement);
+    await waitFor(() => expect(screen.getByText(/is not it/)).toBeTruthy());
+    expect(screen.queryByText('Resolved')).toBeNull(); // no solve was recorded against stale content
   });
 
   it('a verified UNDERPROMOTION answer is playable (the piece follows the answer)', async () => {

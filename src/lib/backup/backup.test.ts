@@ -5,6 +5,7 @@ import { restoreMerge, restoreReplace, snapshotAll, rollbackTo, rollbackToDetail
 import { ALL_SECTIONS, BACKUP_FORMAT_VERSION, checksumOf, utf8Bytes } from './format';
 import { loadLab, mutateLab } from '../mistakeLab';
 import { recoverFromSnapshot, type RecoverySnapshot } from './restore';
+import { installFakeLocks, uninstallFakeLocks } from '../../test-support/webLocks';
 
 /* ============================================================
    Backup & Restore — the full durability contract.
@@ -12,8 +13,10 @@ import { recoverFromSnapshot, type RecoverySnapshot } from './restore';
 
 beforeEach(() => {
   localStorage.clear();
+  installFakeLocks(); // restore/rollback paths take the lab lock — FAIL-CLOSED without one
 });
 afterEach(() => {
+  uninstallFakeLocks();
   localStorage.clear();
 });
 

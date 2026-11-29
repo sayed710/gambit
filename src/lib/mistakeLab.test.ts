@@ -17,6 +17,7 @@ import {
   harvestFromGame,
   isMastered,
   labStats,
+  LabLockUnavailableError,
   markFlags,
   MASTERED_INTERVAL_DAYS,
   MAX_PER_GAME,
@@ -33,7 +34,9 @@ import {
   type MistakeLabState,
 } from './mistakeLab';
 import { resetOnboardingForTests } from './onboarding';
-import { clearPersistStatus, reportPersistFailure, resetPersistStatusForTests } from './persistStatus';
+import { buildBackup } from './backup/exportBackup';
+import { installFakeLocks, uninstallFakeLocks } from '../test-support/webLocks';
+import { clearPersistStatus, getFailures, reportPersistFailure, resetPersistStatusForTests } from './persistStatus';
 
 const NOW = 1_800_000_000_000;
 const DAY = 86_400_000;
@@ -97,6 +100,11 @@ beforeEach(() => {
   resetOnboardingForTests();
   resetPersistStatusForTests();
   localStorage.clear();
+  installFakeLocks(); // the lab write path FAILS CLOSED without a Lock Manager
+});
+
+afterEach(() => {
+  uninstallFakeLocks();
 });
 
 describe('harvestFromGame', () => {
@@ -1197,7 +1205,7 @@ describe('cross-tab write safety (generation check)', () => {
   });
 
   it('a no-op operation does not write (the generation stays put)', async () => {
-    seededLab();
+    await seededLab();
     const before = loadLab().gen;
     expect((await mutateLab((lab) => lab)).ok).toBe(true);
     expect(loadLab().gen).toBe(before);
@@ -1421,48 +1429,6 @@ describe('cross-tab runner safety (guarded completion)', () => {
 });
 
 describe('REAL cross-tab coordination (Web Locks mutex + guards)', () => {
-  /** A deterministic in-process Lock Manager: requests for a held lock are
-      QUEUED (real mutex semantics), so concurrently launched mutations
-      genuinely serialize — this is how two tabs' conflicting writes behave
-      with the Web Locks API in a real browser. */
-  function installFakeLocks(): { log: string[] } {
-    const log: string[] = [];
-    const held = new Set<string>();
-    const queues = new Map<string, (() => void)[]>();
-    const drain = (name: string) => {
-      const q = queues.get(name);
-      if (q && q.length > 0) {
-        const next = q.shift()!;
-        next();
-      } else {
-        held.delete(name);
-      }
-    };
-    (navigator as unknown as { locks: unknown }).locks = {
-      request: (name: string, cb: () => Promise<unknown>) =>
-        new Promise((resolve, reject) => {
-          log.push(`request:${name}`);
-          const start = () => {
-            held.add(name);
-            Promise.resolve()
-              .then(cb)
-              .then(resolve, reject)
-              .finally(() => drain(name));
-          };
-          if (held.has(name)) {
-            queues.set(name, [...(queues.get(name) ?? []), start]);
-          } else {
-            start();
-          }
-        }),
-    };
-    return { log };
-  }
-
-  afterEach(() => {
-    delete (navigator as unknown as { locks?: unknown }).locks;
-  });
-
   it('two CONCURRENTLY launched completions serialize through the lock — no lost update', async () => {
     const locks = installFakeLocks();
     const { ex } = sessionLab();
@@ -1526,7 +1492,7 @@ describe('REAL cross-tab coordination (Web Locks mutex + guards)', () => {
   it('markFlags cannot leak a stale board\u2019s flags into a NEWER session', () => {
     const { ex, state } = sessionLab();
     const lab: MistakeLabState = { ...state, session: { ...state.session!, startedAt: NOW + 5000 } };
-    const res = markFlags(lab, ex.id, { assisted: true }, { startedAt: NOW });
+    const res = markFlags(lab, ex.id, { assisted: true }, { startedAt: NOW, exercise: ex });
     expect(res.session?.flags[ex.id]).toBeUndefined(); // the newer session stays untouched
   });
 
@@ -1562,17 +1528,17 @@ describe('lock coordination honesty (callback errors vs lock refusals)', () => {
     let runs = 0;
     const boom = new Error('restore failed inside the lock');
     (navigator as unknown as { locks: unknown }).locks = {
-      request: (_name: string, _cb: () => Promise<unknown>) =>
-        new Promise((_resolve, reject) => {
-          runs += 1;
-          reject(boom); // the callback's failure surfaces as the request's rejection
-        }),
+      // the callback STARTS and throws — its error must propagate untouched
+      request: (_name: string, cb: () => Promise<unknown>) => {
+        runs += 1;
+        return Promise.resolve().then(cb);
+      },
     };
     await expect(withLabLock(() => Promise.reject(boom))).rejects.toBe(boom);
     expect(runs).toBe(1); // exactly one run — a failed restore is never retried unlocked
   });
 
-  it('a lock-REQUEST refusal (before the callback) falls back to the unlocked generation-checked path', async () => {
+  it('FAIL-CLOSED: a lock-REQUEST refusal never executes the callback', async () => {
     let requests = 0;
     let runs = 0;
     (navigator as unknown as { locks: unknown }).locks = {
@@ -1581,13 +1547,98 @@ describe('lock coordination honesty (callback errors vs lock refusals)', () => {
         return Promise.reject(new DOMException('lock manager refused', 'NotAllowedError'));
       },
     };
-    const result = await withLabLock(() => {
+    await expect(withLabLock(() => {
       runs += 1;
       return 'value';
-    });
+    })).rejects.toBeInstanceOf(LabLockUnavailableError);
     expect(requests).toBe(1);
-    expect(runs).toBe(1); // the fallback ran once, explicitly
-    expect(result).toBe('value');
+    expect(runs).toBe(0); // the mutation NEVER ran unlocked
   });
 });
 
+describe('FAIL-CLOSED lock policy (no unsafe unlocked mutations)', () => {
+  afterEach(() => {
+    uninstallFakeLocks();
+  });
+
+  it('an UNAVAILABLE Lock Manager never executes the mutation: data preserved, failure surfaced, reads and export still work', async () => {
+    uninstallFakeLocks(); // jsdom default: NO navigator.locks at all
+    let opRuns = 0;
+    const res = await mutateLab((lab) => {
+      opRuns += 1;
+      return { ...lab, lastHarvestAt: 123 };
+    });
+    expect(opRuns).toBe(0); // the conflicting mutation NEVER ran unlocked
+    expect(res.ok).toBe(false);
+    expect(res.committed).toBe(false);
+    expect(res.reason).toBe('lock-unavailable');
+    // existing data PRESERVED
+    const before = localStorage.getItem('gambit.mistakeLab.v1');
+    expect(localStorage.getItem('gambit.mistakeLab.v1')).toBe(before);
+    // ACTIONABLE user-visible error through the persist banner
+    const failures = getFailures().filter((f) => f.key === 'gambit.mistakeLab.v1');
+    expect(failures.length).toBeGreaterThan(0);
+    expect(failures[0].kind).toBe('unavailable');
+    expect(failures[0].detail).toContain('NOT saved');
+    // read-only paths stay practical: loading and EXPORT work without locks
+    expect(loadLab()).toBeTruthy();
+    const backup = buildBackup();
+    expect(backup.text).toContain('"app": "gambit"');
+  });
+
+  it('a REFUSING Lock Manager fails closed the same way', async () => {
+    (navigator as unknown as { locks: unknown }).locks = {
+      request: () => Promise.reject(new DOMException('refused', 'NotAllowedError')),
+    };
+    let opRuns = 0;
+    const res = await mutateLab(() => {
+      opRuns += 1;
+      return emptyLabState();
+    });
+    expect(opRuns).toBe(0);
+    expect(res.reason).toBe('lock-unavailable');
+    expect(localStorage.getItem('gambit.mistakeLab.v1')).toBeNull(); // nothing was written
+  });
+
+  it('saveLab also fails closed (no write, ok:false)', async () => {
+    uninstallFakeLocks();
+    const res = await saveLab(emptyLabState());
+    expect(res.ok).toBe(false);
+    expect(localStorage.getItem('gambit.mistakeLab.v1')).toBeNull();
+  });
+});
+
+describe('monotonic attempt flags (full identity guard)', () => {
+  it('a stale tab\u2019s local view can never DOWNGRADE another tab\u2019s recorded flags', () => {
+    const { ex, state } = sessionLab();
+    // another tab already recorded: hint used (assisted) + a wrong guess (firstTry=false)
+    const flagged = markFlags(state, ex.id, { assisted: true, firstTry: false });
+    // this stale tab reports the OPPOSITE (its local refs are behind)
+    const res = markFlags(flagged, ex.id, { assisted: false, firstTry: true });
+    expect(res.session?.flags[ex.id]).toEqual({ assisted: true, firstTry: false }); // monotonic — nothing downgraded
+  });
+
+  it('assisted can only turn ON, firstTry only OFF', () => {
+    const { ex, state } = sessionLab();
+    const hinted = markFlags(state, ex.id, { assisted: true });
+    expect(hinted.session?.flags[ex.id]).toEqual({ assisted: true, firstTry: true });
+    const guessed = markFlags(hinted, ex.id, { firstTry: false });
+    expect(guessed.session?.flags[ex.id]).toEqual({ assisted: true, firstTry: false });
+    // re-reporting firstTry=true (stale) keeps false; re-reporting assisted=false keeps true
+    const stale = markFlags(guessed, ex.id, { assisted: false, firstTry: true });
+    expect(stale.session?.flags[ex.id]).toEqual({ assisted: true, firstTry: false });
+  });
+
+  it('the FULL identity guard applies to flags: new session / non-current / changed content are refused', () => {
+    const { ex, state } = sessionLab();
+    // a NEWER session with the same exercise id
+    const newSession: MistakeLabState = { ...state, session: { ...state.session!, startedAt: NOW + 5000 } };
+    expect(markFlags(newSession, ex.id, { assisted: true }, { startedAt: NOW, exercise: ex })).toBe(newSession);
+    // a non-current exercise (cursor advanced)
+    const advanced: MistakeLabState = { ...state, session: { ...state.session!, index: 1 } };
+    expect(markFlags(advanced, ex.id, { assisted: true }, { startedAt: NOW, exercise: ex })).toBe(advanced);
+    // changed content (same id, reconciled answer)
+    const changed: MistakeLabState = { ...state, exercises: [{ ...ex, bestSan: 'Be2' }] };
+    expect(markFlags(changed, ex.id, { assisted: true }, { startedAt: NOW, exercise: ex })).toBe(changed);
+  });
+});

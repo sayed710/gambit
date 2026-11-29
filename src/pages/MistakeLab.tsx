@@ -76,10 +76,22 @@ function LabRunner({
     exercise,
   });
 
+  // attempt-local refs stay MONOTONICALLY merged with the persisted truth:
+  // another tab's hint (assisted) or wrong guess (firstTry=false) is adopted
+  // the moment the durable state shows it — never un-learned locally
+  useEffect(() => {
+    const persisted = state.session?.flags?.[exercise.id];
+    if (persisted) {
+      assistedRef.current = persisted.assisted || assistedRef.current;
+      firstTryRef.current = persisted.firstTry && firstTryRef.current;
+    }
+  }, [state, exercise.id]);
+
   const persistFlags = useCallback(() => {
     // through the cross-tab-safe path — rebased on the durable state, and
-    // guarded against leaking into a session this board was never mounted for
-    void mutate((lab) => markFlags(lab, exercise.id, { assisted: assistedRef.current, firstTry: firstTryRef.current }, { startedAt: mountedFor.current.startedAt }));
+    // guarded by the FULL identity (session + current exercise + content):
+    // a stale board's flags cannot leak into a session it was never mounted for
+    void mutate((lab) => markFlags(lab, exercise.id, { assisted: assistedRef.current, firstTry: firstTryRef.current }, mountedFor.current));
   }, [exercise.id, mutate]);
 
   const settle = useCallback(() => {
@@ -410,7 +422,7 @@ export default function MistakeLab() {
             Session · exercise {session.index + 1} of {session.queue.length} · {cleanCount} clean so far
           </p>
           <LabRunner
-            key={exercise.id}
+            key={`${exercise.id}:${state.session?.startedAt ?? 'x'}:${exercise.bestSan}`} // a NEW session or reconciled content remounts the board (fresh identity + refs)
             exercise={exercise}
             state={state}
             mutate={mutate}

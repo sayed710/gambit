@@ -2,6 +2,7 @@ import { cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ProfileProvider, useProfile } from './ProfileContext';
 import { loadLab, saveLab } from '../lib/mistakeLab';
+import { installFakeLocks, uninstallFakeLocks } from '../test-support/webLocks';
 
 /* The DELETION COORDINATION contract: the lab purge of a deleted game's
    exercises happens only AFTER the durable profile write is verified, so a
@@ -74,9 +75,11 @@ function Probe() {
 describe('profile deletion ↔ lab purge coordination', () => {
   beforeEach(() => {
     localStorage.clear();
+    installFakeLocks();
     seedAll();
   });
   afterEach(() => {
+    uninstallFakeLocks();
     cleanup();
     deleteProbe = null;
   });
