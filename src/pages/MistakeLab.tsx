@@ -74,14 +74,33 @@ function LabRunner({
     mutate((lab) => markFlags(lab, exercise.id, { assisted: assistedRef.current, firstTry: firstTryRef.current }));
   }, [exercise.id, mutate]);
 
-  const settle = useCallback(
-    (outcome: LabOutcome) => {
+  const settle = useCallback(() => {
       if (resolvedRef.current) return; // exactly once, even under rapid repeats
+      // THE guarded completion: the operation verifies — against the
+      // FRESHLY READ durable state — that this board's exercise is still
+      // the session's current one (another tab may have advanced, resolved
+      // or removed it), and the outcome is derived from the FRESH persisted
+      // flags merged with this attempt's local ones (another tab's wrong
+      // guess or hint on the same exercise must count — never a fake clean)
+      let landed: LabOutcome | null = null;
+      const res = mutate((lab) => {
+        const current = currentExercise(lab);
+        if (!current || current.id !== exercise.id) return lab; // stale board — nothing to grade
+        const fresh = lab.session?.flags?.[exercise.id] ?? { assisted: false, firstTry: true };
+        const outcome: LabOutcome = fresh.assisted || assistedRef.current ? 'assisted' : fresh.firstTry && firstTryRef.current ? 'clean' : 'after-wrong';
+        landed = outcome;
+        return completeCurrent(lab, outcome, Date.now());
+      });
+      if (!res.ok || landed === null) {
+        // the durable state did not change (storage failure or a concurrent
+        // tab moved on): do NOT present the outcome as recorded — surface
+        // the failure and allow another attempt
+        resolvedRef.current = false;
+        setFeedback('Could not save this result — storage rejected the write. The storage banner has details; try again.');
+        return;
+      }
       resolvedRef.current = true;
-      // ATOMIC: the SR outcome, the session result and the cursor advance
-      // land in ONE durable write — a reload mid-presentation can never
-      // re-present (and re-record) the resolved exercise
-      mutate((lab) => completeCurrent(lab, outcome, Date.now()));
+      const outcome: LabOutcome = landed;
       onResolved(exercise, outcome);
       playSound(outcome === 'clean' ? 'win' : 'click');
     },
@@ -108,9 +127,8 @@ function LabRunner({
         setFeedback(`${move.san} is not it — the position calls for something better. Try again.`);
         return 'illegal';
       }
-      const outcome: LabOutcome = assistedRef.current ? 'assisted' : firstTryRef.current ? 'clean' : 'after-wrong';
       setFeedback(`Found it — ${move.san}.`);
-      settle(outcome);
+      settle(); // the outcome derives from the FRESH persisted flags inside the guarded op
       return 'ok';
     },
     [exercise, settle, persistFlags],
@@ -310,7 +328,7 @@ export default function MistakeLab() {
     // a freshly read state through the cross-tab-safe path; the note is
     // built from the LAST applied attempt (retries overwrite the capture)
     let note: string | null = null;
-    mutate((lab) => {
+    const res = mutate((lab) => {
       const result = harvestAll(profile, lab, Date.now());
       if (result.gamesScanned === 0) {
         note = 'No reviewed games found — run a Review on a finished game first. The Lab only uses verified analysis.';
@@ -329,7 +347,9 @@ export default function MistakeLab() {
       }
       return result.state;
     });
-    setSyncNote(note);
+    // a failed write is reported HONESTLY — never as a successful sync
+    if (!res.ok) setSyncNote('Could not save the sync — storage rejected the write. The storage banner has details.');
+    else setSyncNote(note);
   };
 
   return (

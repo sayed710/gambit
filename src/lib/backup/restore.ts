@@ -159,14 +159,18 @@ function writeLabSection(value: unknown): unknown {
     const cur = localStorage.getItem(key);
     if (cur !== null) {
       const parsed = JSON.parse(cur) as { gen?: unknown } | null;
-      if (parsed && typeof parsed === 'object' && typeof parsed.gen === 'number' && Number.isFinite(parsed.gen)) {
+      // ONLY a well-formed integer counts as a generation: a fractional or
+      // malformed value would poison the monotonic bump (and every later
+      // concurrency comparison) — such a disk state reads as zero
+      if (parsed && typeof parsed === 'object' && typeof parsed.gen === 'number' && Number.isInteger(parsed.gen) && parsed.gen >= 0) {
         diskGen = parsed.gen;
       }
     }
   } catch {
     // unreadable current value — the incoming gen still bounds the write
   }
-  const incomingGen = isNum((value as Record<string, unknown>).gen) ? ((value as Record<string, unknown>).gen as number) : 0;
+  const incomingRaw = (value as Record<string, unknown>).gen;
+  const incomingGen = typeof incomingRaw === 'number' && Number.isInteger(incomingRaw) && incomingRaw >= 0 ? incomingRaw : 0;
   const written = { ...(value as Record<string, unknown>), gen: Math.max(diskGen, incomingGen) + 1 };
   writeJsonChecked(key, written);
   return written;
@@ -485,7 +489,17 @@ export function restoreMerge(parsed: ParsedBackup): RestoreResult {
         const curEx = Array.isArray(cur.exercises) ? (cur.exercises as unknown[]) : [];
         const incEx = Array.isArray(incLab.exercises) ? (incLab.exercises as unknown[]) : [];
         const curIds = new Set(curEx.filter(isObj).map((x) => String((x as { id?: unknown }).id ?? '')).filter(Boolean));
-        const additions = incEx.filter((x) => isObj(x) && !curIds.has(String((x as { id?: unknown }).id ?? '')));
+        // existing-wins against the DEVICE — and each accepted incoming id
+        // joins the seen set, so duplicates WITHIN the backup itself are
+        // appended once, never twice
+        const seen = new Set(curIds);
+        const additions: unknown[] = [];
+        for (const x of incEx) {
+          const id = isObj(x) ? String((x as { id?: unknown }).id ?? '') : '';
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          additions.push(x);
+        }
         const curSession = isObj(cur.session) ? cur.session : null;
         const incSession = isObj(incLab.session) ? incLab.session : null;
         const lastHarvest = Math.max(isNum(cur.lastHarvestAt) ? (cur.lastHarvestAt as number) : 0, isNum(incLab.lastHarvestAt) ? (incLab.lastHarvestAt as number) : 0);

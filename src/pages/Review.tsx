@@ -845,10 +845,10 @@ export default function Review() {
                     // unchanged decisions keep their SR progress, and an
                     // unverifiable report changes nothing. The counts come
                     // from the LAST applied attempt (retries overwrite them).
-                    let counts = { added: 0, updated: 0, changed: 0, removed: 0, rejected: false };
+                    let counts = { added: 0, updated: 0, changed: 0, removed: 0, rejected: false, reason: undefined as string | undefined };
                     const res = mutateLab((lab) => {
                       const r = sendGameToLab(lab, record, report, Date.now());
-                      counts = { added: r.added, updated: r.updated, changed: r.changed, removed: r.removed, rejected: r.rejected };
+                      counts = { added: r.added, updated: r.updated, changed: r.changed, removed: r.removed, rejected: r.rejected, reason: r.reason };
                       return r.state;
                     });
                     if (!res.ok) {
@@ -856,7 +856,11 @@ export default function Review() {
                       return;
                     }
                     if (counts.rejected) {
-                      toast('This game’s cached review could not be verified against the game record — nothing was sent. Re-run the Review to refresh it.');
+                      toast(
+                        counts.reason === 'game-deleted'
+                          ? 'This game is no longer in your library (it was deleted, or the profile was reset, in another tab) — nothing was sent.'
+                          : 'This game’s cached review could not be verified against the game record — nothing was sent. Re-run the Review to refresh it.',
+                      );
                       return;
                     }
                     const refresh = counts.updated + counts.changed + counts.removed;

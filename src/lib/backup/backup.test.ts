@@ -3,6 +3,7 @@ import { buildBackup, buildIntegrity, collectSections } from './exportBackup';
 import { BackupError, parseBackupText, previewBackup } from './validate';
 import { restoreMerge, restoreReplace, snapshotAll, rollbackTo, rollbackToDetailed, verifySnapshotRestored, persistRecoverySnapshot, loadRecoverySnapshot, discardRecoverySnapshot, applyRecoverySnapshot, RESTORE_RECOVERY_KEY } from './restore';
 import { ALL_SECTIONS, BACKUP_FORMAT_VERSION, checksumOf, utf8Bytes } from './format';
+import { loadLab, mutateLab } from '../mistakeLab';
 
 /* ============================================================
    Backup & Restore — the full durability contract.
@@ -1097,7 +1098,7 @@ describe('mistake lab backup integration', () => {
     const ex = bad.sections.mistakeLab.exercises[0] as { fenBefore: string; bestSan: string };
     ex.fenBefore = '6k1/5ppp/8/8/8/8/8/4R2K w - - 0 1';
     ex.bestSan = 'Re8';
-    expect(() => parseBackupText(reseal(bad))).toThrowError(/noncanonical answer/);
+    expect(() => parseBackupText(reseal(bad))).toThrowError(/unplayable, noncanonical or turn-mismatched/);
     const bad2 = JSON.parse(buildBackup().text);
     (bad2.sections.mistakeLab.exercises[0] as { classification: string }).classification = 'hacked-class';
     expect(() => parseBackupText(reseal(bad2))).toThrowError(/unknown classification/);
@@ -1130,4 +1131,59 @@ describe('mistake lab backup integration', () => {
     // the lab came back exactly as it was before the failed restore
     expect(localStorage.getItem('gambit.mistakeLab.v1')).toBe(before);
   });
+  it('VALIDATION rejects a FRACTIONAL generation; a valid restore stays writable afterwards', () => {
+    seedLab();
+    const bad = JSON.parse(buildBackup().text);
+    (bad.sections.mistakeLab as { gen: number }).gen = 1.5; // would poison every later concurrency check
+    expect(() => parseBackupText(reseal(bad))).toThrowError(/generation counter/);
+    // round-trip: an ACCEPTED restore leaves a lab the app can still save to
+    const lab = seedLab();
+    const text = buildBackup().text;
+    localStorage.clear();
+    restoreReplace(parseBackupText(text));
+    expect(mutateLab((s) => ({ ...s, lastHarvestAt: 123 })).ok).toBe(true); // writable after the restore
+    expect(loadLab().gen as number).toBeGreaterThan(lab.gen as number); // the generation chain continues monotonically
+  });
+
+  it('VALIDATION rejects duplicate exercise ids WITHIN the backup (no id inflation)', () => {
+    // the strictest of the two remediation options: validation refuses the
+    // file outright; the merge’s seen-set remains as defense in depth
+    const dup: Record<string, unknown> = labExercise('g9:1', 'g9');
+    const incoming: Record<string, unknown> = {
+      version: 1,
+      gen: 1,
+      exercises: [dup, { ...dup }, { ...dup }], // the same NEW id three times
+      lastHarvestAt: 1,
+    };
+    localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1000, games: [] }));
+    const text = buildBackup().text;
+    const parsed = JSON.parse(text);
+    parsed.sections.mistakeLab = incoming;
+    expect(() => parseBackupText(reseal(parsed))).toThrowError(/duplicate exercise id g9:1/);
+  });
+
+  it('VALIDATION rejects an exercise whose side disagrees with the position turn (loader parity)', () => {
+    seedLab();
+    const bad = JSON.parse(buildBackup().text);
+    // fenBefore is WHITE to move; the exercise claims black — the loader
+    // would quarantine it (a drill that silently disappears)
+    (bad.sections.mistakeLab.exercises[0] as { side: string }).side = 'b';
+    expect(() => parseBackupText(reseal(bad))).toThrowError(/turn-mismatched/);
+  });
+
+  it('VALIDATION rejects sessions referencing missing exercises, stray results, or malformed flags', () => {
+    seedLab();
+    const s1 = JSON.parse(buildBackup().text);
+    (s1.sections.mistakeLab.session as { queue: string[] }).queue = ['g1:2', 'ghost:9'];
+    expect(() => parseBackupText(reseal(s1))).toThrowError(/references missing exercise ghost:9/);
+    const s2 = JSON.parse(buildBackup().text);
+    (s2.sections.mistakeLab.session as { results: { id: string; outcome: string }[] }).results = [
+      { id: 'g2:4', outcome: 'clean' }, // g2:4 is queued at index 1 but NOT yet resolved (cursor 1)
+    ];
+    // results must sit in the RESOLVED prefix the sanitation contract uses
+    expect(() => parseBackupText(reseal(s2))).toThrowError(/outside the resolved prefix/);
+    const s3 = JSON.parse(buildBackup().text);
+    (s3.sections.mistakeLab.session as { flags: Record<string, unknown> }).flags = { 'g2:4': { assisted: 'yes' } };
+    expect(() => parseBackupText(reseal(s3))).toThrowError(/flags for g2:4 are malformed/);
+});
 });

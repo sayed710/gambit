@@ -191,13 +191,15 @@ export function loadLab(): MistakeLabState {
   return normalizeState(loadJSON<unknown>(MISTAKE_LAB_KEY, emptyLabState()));
 }
 
-/** The generation currently on disk (-1 when unreadable — never trust it). */
+/** The generation currently on disk (-1 when unreadable or malformed —
+    only a well-formed non-negative integer counts; anything else makes the
+    next save self-heal by writing a fresh integer generation). */
 function diskGen(): number {
   try {
     const raw = localStorage.getItem(`gambit.${MISTAKE_LAB_KEY}`);
     if (raw === null) return -1;
     const parsed = JSON.parse(raw) as { gen?: unknown } | null;
-    return parsed && typeof parsed === 'object' && typeof parsed.gen === 'number' && Number.isFinite(parsed.gen)
+    return parsed && typeof parsed === 'object' && typeof parsed.gen === 'number' && Number.isInteger(parsed.gen) && parsed.gen >= 0
       ? parsed.gen
       : -1;
   } catch {
@@ -381,6 +383,9 @@ export interface ReconcileResult {
   changed: number;
   /** the report could not be verified — the lab was left UNTOUCHED */
   rejected: boolean;
+  /** why the reconciliation was refused ('game-deleted' = the source game
+      is gone from the durable profile — another tab deleted it or reset) */
+  reason?: 'unverified' | 'game-deleted';
 }
 
 /**
@@ -404,10 +409,10 @@ export function reconcileGame(state: MistakeLabState, record: GameRecord, report
   try {
     harvest = harvestFromGame(record, report, now, { cap: Number.MAX_SAFE_INTEGER });
   } catch {
-    return { state, added: 0, removed: 0, updated: 0, changed: 0, rejected: true };
+    return { state, added: 0, removed: 0, updated: 0, changed: 0, rejected: true, reason: 'unverified' };
   }
   if (harvest.status === 'rejected') {
-    return { state, added: 0, removed: 0, updated: 0, changed: 0, rejected: true };
+    return { state, added: 0, removed: 0, updated: 0, changed: 0, rejected: true, reason: 'unverified' };
   }
   const freshById = new Map(harvest.exercises.map((x) => [x.id, x]));
   const removedIds: string[] = [];
@@ -421,16 +426,28 @@ export function reconcileGame(state: MistakeLabState, record: GameRecord, report
       continue;
     }
     if (fresh.fenBefore === old.fenBefore && fresh.bestSan === old.bestSan) {
-      // the SAME decision — possibly refreshed metadata; progress survives
-      reconciled.push({
-        ...old,
-        playedSan: fresh.playedSan,
-        classification: fresh.classification,
-        cpl: fresh.cpl,
-        opponent: fresh.opponent,
-        playedAt: fresh.playedAt,
-      });
-      updated += 1;
+      // the SAME decision — refresh metadata ONLY when something actually
+      // changed: a no-op refresh would make every repeat send report
+      // "reconciled" and never reach the honest "nothing new" branch
+      const metadataChanged =
+        fresh.playedSan !== old.playedSan ||
+        fresh.classification !== old.classification ||
+        fresh.cpl !== old.cpl ||
+        fresh.opponent !== old.opponent ||
+        fresh.playedAt !== old.playedAt;
+      reconciled.push(
+        metadataChanged
+          ? {
+              ...old,
+              playedSan: fresh.playedSan,
+              classification: fresh.classification,
+              cpl: fresh.cpl,
+              opponent: fresh.opponent,
+              playedAt: fresh.playedAt,
+            }
+          : old,
+      );
+      if (metadataChanged) updated += 1;
     } else {
       // position or verified answer changed — the old progress describes a
       // different exercise now: reset it completely
@@ -447,6 +464,11 @@ export function reconcileGame(state: MistakeLabState, record: GameRecord, report
   const exercises = [...state.exercises.filter((x) => x.gameId !== record.id), ...reconciled, ...additions];
   const purgedIds = new Set([...removedIds, ...changedIds]);
   const session = purgeSessionIds(state.session, purgedIds, exercises);
+  // NOTHING changed (same decisions, same metadata) — return the ORIGINAL
+  // state object so mutateLab recognizes the no-op and skips the write
+  if (additions.length === 0 && removedIds.length === 0 && updated === 0 && changedIds.length === 0) {
+    return { state, added: 0, removed: 0, updated: 0, changed: 0, rejected: false };
+  }
   return {
     state: { ...state, exercises, session, lastHarvestAt: now },
     added: additions.length,
@@ -457,11 +479,24 @@ export function reconcileGame(state: MistakeLabState, record: GameRecord, report
   };
 }
 
+/** The game ids that DURABLY exist right now — or null when there is no
+    durable profile information at all (a fresh install / a harness without
+    a profile), in which case nothing can be claimed deleted. A profile
+    reset WRITES the default profile (games: []), so a stale tab's in-memory
+    games are correctly absent from this set. */
+function durableGameIds(): Set<string> | null {
+  const p = loadJSON<{ games?: { id?: unknown }[] }>('profile', {} as { games?: { id?: unknown }[] });
+  if (!p || typeof p !== 'object' || !Array.isArray(p.games)) return null;
+  return new Set(p.games.map((g) => (g && typeof g === 'object' && typeof g.id === 'string' ? g.id : '')).filter(Boolean));
+}
+
 /**
  * Harvest every completed game that HAS a review cache. Each verified game
  * goes through the shared reconciliation contract: unchanged decisions keep
  * their SR progress, refreshed reports update metadata, changed answers
- * reset, and no-longer-eligible exercises leave.
+ * reset, and no-longer-eligible exercises leave. Games deleted (or wiped by
+ * a profile reset) in ANOTHER tab are never resurrected: the supplied list
+ * is reconciled against the DURABLE profile before anything is read.
  */
 export function harvestAll(profile: { games: GameRecord[] }, state: MistakeLabState, now: number): HarvestResult {
   let acc = state;
@@ -471,7 +506,9 @@ export function harvestAll(profile: { games: GameRecord[] }, state: MistakeLabSt
   let removed = 0;
   let gamesScanned = 0;
   let gamesRejected = 0;
+  const durable = durableGameIds();
   for (const record of profile.games) {
+    if (durable && !durable.has(record.id)) continue; // deleted/reset elsewhere — never re-harvest
     const report = loadJSON<unknown>(`review.${record.id}`, null) as GameReport | null;
     if (!report) continue; // no cache — nothing to scan for this game
     // a PRESENT cache counts as scanned even when malformed: the sync note
@@ -606,6 +643,12 @@ export function purgeGame(state: MistakeLabState, gameId: string): MistakeLabSta
     exercises are never touched. Takes the record + its cached report and
     returns the reconciled lab. */
 export function sendGameToLab(state: MistakeLabState, record: GameRecord, report: GameReport, now: number): ReconcileResult {
+  // a game deleted (or wiped by a profile reset) in ANOTHER tab is never
+  // re-imported from this tab's stale view
+  const durable = durableGameIds();
+  if (durable && !durable.has(record.id)) {
+    return { state, added: 0, removed: 0, updated: 0, changed: 0, rejected: true, reason: 'game-deleted' };
+  }
   return reconcileGame(state, record, report, now);
 }
 

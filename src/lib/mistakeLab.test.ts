@@ -29,6 +29,7 @@ import {
   sendGameToLab,
   startSession,
   type LabExercise,
+  type LabOutcome,
   type MistakeLabState,
 } from './mistakeLab';
 import { resetOnboardingForTests } from './onboarding';
@@ -1002,15 +1003,16 @@ describe('reconciliation — the ONE shared contract (Sync + Review send)', () =
         flags: { 'g1:2': { assisted: true, firstTry: false } },
       },
     };
-    // the re-reviewed report says the engine's best at ply 2 is now Be2
+    // the re-reviewed report says the engine's best at ply 2 is now Be2,
+    // and re-grades ply 4's cost (metadata-only change)
     const reReport = reportFor(GAME_MOVES, {
       2: { classification: 'blunder' as MoveClass, cpl: 320, bestSan: 'Be2' },
-      4: { classification: 'mistake' as MoveClass, cpl: 150, bestSan: 'Nf3' },
+      4: { classification: 'mistake' as MoveClass, cpl: 160, bestSan: 'Nf3' },
     });
     const res = reconcileGame(withSession, rec, reReport, NOW + DAY);
     expect(res.rejected).toBe(false);
     expect(res.changed).toBe(1);
-    expect(res.updated).toBe(1); // g1:4 is unchanged — progress survives
+    expect(res.updated).toBe(1); // g1:4: metadata refreshed, progress survives
     const x = res.state.exercises.find((e) => e.id === 'g1:2')!;
     expect(x.bestSan).toBe('Be2');
     expect(x.attempts).toBe(0); // answer-dependent progress RESET
@@ -1039,9 +1041,14 @@ describe('reconciliation — the ONE shared contract (Sync + Review send)', () =
       session: { queue: ['g1:2', 'g1:4'], index: 1, startedAt: NOW, results: [{ id: 'g1:2', outcome: 'clean' }], flags: {} },
     };
     const res = reconcileGame(withSession, rec, base, NOW + DAY);
-    expect(res.updated).toBe(2);
+    // an IDENTICAL report changes NOTHING — the original state object is
+    // returned so mutateLab recognizes the no-op (a repeat send never
+    // claims "reconciled" and the honest "nothing new" branch is reachable)
+    expect(res.updated).toBe(0);
     expect(res.changed).toBe(0);
     expect(res.removed).toBe(0);
+    expect(res.added).toBe(0);
+    expect(res.state).toBe(withSession);
     expect(res.state.session?.queue).toEqual(['g1:2', 'g1:4']);
     expect(res.state.session?.index).toBe(1);
     expect(res.state.session?.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]);
@@ -1231,5 +1238,147 @@ describe('hints (meaningful, answer-safe)', () => {
     expect(hr).toContain('e1');
     expect(hr).not.toContain('e8');
     expect(hr).not.toContain('Re8');
+  });
+});
+
+describe('durable-profile gate (stale tabs never resurrect deleted games)', () => {
+  function seedDurableProfile(gameIds: string[]): void {
+    localStorage.setItem(
+      'gambit.profile',
+      JSON.stringify({
+        games: gameIds.map((id) => ({
+          id,
+          date: NOW - DAY,
+          mode: 'ai',
+          timeControl: { id: '10+0', label: '10 min', category: 'Rapid', minutes: 10, increment: 0 },
+          playerColor: 'w',
+          opponentName: 'Engine',
+          opponentRating: 1200,
+          result: 'win',
+          reason: 'checkmate',
+          moves: GAME_MOVES,
+          pgn: GAME_MOVES.join(' '),
+          ratingBefore: 1200,
+          ratingAfter: 1216,
+        })),
+      }),
+    );
+  }
+
+  it('sync SKIPS games another tab deleted (the durable profile is authoritative)', () => {
+    const { rec, report } = gameWithMistake();
+    localStorage.setItem('gambit.review.g1', JSON.stringify(report));
+    // another tab DELETED g1: the durable profile no longer lists it
+    seedDurableProfile([]);
+    // this stale tab still holds g1 in its in-memory profile
+    const res = harvestAll({ games: [rec] }, emptyLabState(), NOW);
+    expect(res.gamesScanned).toBe(0);
+    expect(res.added).toBe(0);
+    expect(res.state.exercises).toHaveLength(0); // nothing resurrected
+  });
+
+  it('sync after a PROFILE RESET in another tab re-imports nothing', () => {
+    const { rec, report } = gameWithMistake();
+    localStorage.setItem('gambit.review.g1', JSON.stringify(report));
+    seedDurableProfile([]); // a reset writes the default (empty) profile
+    const res = harvestAll({ games: [rec] }, emptyLabState(), NOW);
+    expect(res.added).toBe(0);
+    expect(res.state.exercises).toHaveLength(0);
+  });
+
+  it('sync still works when NO durable profile exists yet (fresh install / first run)', () => {
+    const { rec, report } = gameWithMistake();
+    localStorage.setItem('gambit.review.g1', JSON.stringify(report));
+    const res = harvestAll({ games: [rec] }, emptyLabState(), NOW);
+    expect(res.added).toBe(1); // permissive when there is no durable profile to contradict
+  });
+
+  it('a REVIEW SEND for a deleted game is refused with an explicit reason', () => {
+    const { rec, report } = gameWithMistake();
+    seedDurableProfile(['other-game']); // g1 is gone durably
+    const res = sendGameToLab(emptyLabState(), rec, report, NOW);
+    expect(res.rejected).toBe(true);
+    expect(res.reason).toBe('game-deleted');
+    expect(res.state.exercises).toHaveLength(0);
+  });
+
+  it('a REVIEW SEND for a game that IS durable proceeds through the same contract', () => {
+    const { rec, report } = gameWithMistake();
+    seedDurableProfile(['g1']);
+    const res = sendGameToLab(emptyLabState(), rec, report, NOW);
+    expect(res.rejected).toBe(false);
+    expect(res.added).toBe(1);
+  });
+
+  it('a no-op reconcile returns the ORIGINAL state — a repeat send reports nothing new', () => {
+    const { rec, report } = gameWithMistake();
+    seedDurableProfile(['g1']);
+    const first = sendGameToLab(emptyLabState(), rec, report, NOW);
+    const second = sendGameToLab(first.state, rec, report, NOW + DAY);
+    expect(second.added).toBe(0);
+    expect(second.updated).toBe(0);
+    expect(second.state).toBe(first.state); // identity — mutateLab skips the write
+  });
+});
+
+describe('cross-tab runner safety (guarded completion)', () => {
+  function sessionLab(): { ex: LabExercise; state: MistakeLabState } {
+    const { rec, report } = gameWithMistake();
+    const [ex] = harvestFromGame(rec, report, NOW).exercises;
+    const state: MistakeLabState = {
+      ...emptyLabState(),
+      exercises: [ex],
+      session: { queue: ['g1:2'], index: 0, startedAt: NOW, results: [], flags: {} },
+    };
+    return { ex, state };
+  }
+
+  it('a completion is REFUSED when the durable session moved past this board (stale grading)', () => {
+    const { ex, state } = sessionLab();
+    saveLab(state);
+    // "another tab" advanced the session (this exercise got resolved there)
+    mutateLab((lab) => completeCurrent(lab, 'clean', NOW + 1));
+    // the stale board's settle: the op finds the session NO LONGER pointing
+    // at g1:2 (it is complete) — nothing may be graded again
+    let landed = false;
+    const res = mutateLab((lab) => {
+      const cur = currentExercise(lab);
+      if (!cur || cur.id !== ex.id) return lab; // stale board
+      landed = true;
+      return completeCurrent(lab, 'clean', NOW + 2);
+    });
+    expect(res.ok).toBe(true);
+    expect(landed).toBe(false); // the stale board graded NOTHING
+    const done = loadLab();
+    expect(done.session?.index).toBe(1); // the session stays complete (summary state)
+    expect(done.exercises[0].attempts).toBe(1); // exactly ONE SR update total
+  });
+
+  it('the outcome comes from the FRESH persisted flags: another tab\u2019s hint counts as assisted', () => {
+    const { ex, state } = sessionLab();
+    // "another tab" used a hint on this exercise (persisted assisted=true)
+    saveLab(markFlags(state, ex.id, { assisted: true }));
+    // this board's local refs say nothing was used — the FRESH flags win
+    let outcome: LabOutcome | null = null;
+    mutateLab((lab) => {
+      const fresh = lab.session?.flags?.[ex.id] ?? { assisted: false, firstTry: true };
+      outcome = fresh.assisted ? 'assisted' : fresh.firstTry ? 'clean' : 'after-wrong';
+      return completeCurrent(lab, outcome, NOW + 1);
+    });
+    expect(outcome).toBe('assisted'); // never a fake clean
+    expect(loadLab().session?.results).toEqual([{ id: ex.id, outcome: 'assisted' }]);
+  });
+
+  it('another tab\u2019s wrong guess turns this board\u2019s first-try into after-wrong', () => {
+    const { ex, state } = sessionLab();
+    // "another tab" recorded a wrong guess (firstTry=false persisted)
+    saveLab(markFlags(state, ex.id, { firstTry: false }));
+    let outcome: LabOutcome | null = null;
+    mutateLab((lab) => {
+      const fresh = lab.session?.flags?.[ex.id] ?? { assisted: false, firstTry: true };
+      outcome = fresh.assisted ? 'assisted' : fresh.firstTry ? 'clean' : 'after-wrong';
+      return completeCurrent(lab, outcome, NOW + 1);
+    });
+    expect(outcome).toBe('after-wrong');
   });
 });

@@ -320,6 +320,79 @@ describe('MistakeLab page', () => {
     await waitFor(() => expect(screen.getByText('Exercises: 2')).toBeTruthy());
   });
 
+
+  it('REGRESSION: a FAILED save never presents the answer as recorded (honest failure, retry allowed)', async () => {
+    seedProfile();
+    localStorage.setItem('gambit.review.g1', JSON.stringify(reviewReport()));
+    harness();
+    fireEvent.click(screen.getByRole('button', { name: 'Sync from reviewed games' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Start session (1)' }));
+    // storage rejects the lab write
+    const realSet = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key: string, value: string) {
+      if (key === 'gambit.mistakeLab.v1') {
+        throw new DOMException('quota exceeded', 'QuotaExceededError');
+      }
+      return realSet.call(this, key, value);
+    };
+    try {
+      fireEvent.click(document.querySelector('[data-square="g1"]') as HTMLElement);
+      fireEvent.click(document.querySelector('[data-square="f3"]') as HTMLElement);
+      await waitFor(() => expect(screen.getByText(/Could not save this result/)).toBeTruthy());
+      // NO resolved view, NO recorded outcome — the answer is not faked
+      expect(screen.queryByText('Resolved')).toBeNull();
+    } finally {
+      Storage.prototype.setItem = realSet;
+    }
+    // the runner allows ANOTHER attempt once storage recovers
+    fireEvent.click(document.querySelector('[data-square="g1"]') as HTMLElement);
+    fireEvent.click(document.querySelector('[data-square="f3"]') as HTMLElement);
+    await waitFor(() => expect(screen.getByText('Resolved')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await waitFor(() => expect(screen.getByText('Session complete')).toBeTruthy());
+    const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+    expect(stored.exercises[0].attempts).toBe(1); // exactly one durable outcome
+  });
+
+  it('REGRESSION: a STALE board (another tab advanced the session) grades NOTHING and refreshes', async () => {
+    const exercise = labExerciseFixture();
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({
+        version: 1,
+        exercises: [exercise, { ...exercise, id: 'g1:9', ply: 9 }],
+        session: { queue: ['g1:2', 'g1:9'], index: 0, startedAt: 1, results: [], flags: {} },
+        lastHarvestAt: 1,
+      }),
+    );
+    harness();
+    expect(screen.getByText(/exercise 1 of 2/)).toBeTruthy();
+    // "another tab" resolves exercise 1 and advances the durable session —
+    // WITHOUT this tab's storage event having fired yet
+    const disk = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!);
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({
+        ...disk,
+        gen: disk.gen + 1,
+        // the other tab's ATOMIC completion: cursor + result + the SR outcome
+        session: { ...disk.session, index: 1, results: [{ id: 'g1:2', outcome: 'clean' }] },
+        exercises: disk.exercises.map((x: { id: string; attempts?: number; solved?: number }) =>
+          x.id === 'g1:2' ? { ...x, attempts: (x.attempts ?? 0) + 1, solved: (x.solved ?? 0) + 1 } : x,
+        ),
+      }),
+    );
+    // the stale board submits its answer for the NO-LONGER-CURRENT exercise
+    fireEvent.click(document.querySelector('[data-square="g1"]') as HTMLElement);
+    fireEvent.click(document.querySelector('[data-square="f3"]') as HTMLElement);
+    // the guarded op refused to grade: no duplicate outcome, and the page
+    // refreshed onto the session's real current exercise
+    await waitFor(() => expect(screen.getByText(/exercise 2 of 2/)).toBeTruthy());
+    const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+    expect(stored.session.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]); // exactly the other tab's result
+    expect(stored.exercises.find((x: { id: string }) => x.id === 'g1:2').attempts).toBe(1); // no double SR update
+  });
+
   it('a verified UNDERPROMOTION answer is playable (the piece follows the answer)', async () => {
     seedProfile();
     // a real promotion position: white pawn g7, kings apart; g8=N is legal
