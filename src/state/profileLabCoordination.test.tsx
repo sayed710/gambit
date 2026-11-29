@@ -105,6 +105,70 @@ describe('profile deletion ↔ lab purge coordination', () => {
     expect(lab.exercises).toHaveLength(0);
   });
 
+it('a queued purge does NOT delete drills of a game RE-IMPORTED while it waited (re-check inside the lock)', async () => {
+    // a real mutex so the purge genuinely QUEUES while the re-import lands
+    const held = new Set<string>();
+    const queues = new Map<string, (() => void)[]>();
+    const drain = (name: string) => {
+      const q = queues.get(name);
+      if (q && q.length > 0) q.shift()!();
+      else held.delete(name);
+    };
+    (navigator as unknown as { locks: unknown }).locks = {
+      request: (name: string, cb: () => Promise<unknown>) =>
+        new Promise((resolve, reject) => {
+          const start = () => {
+            held.add(name);
+            Promise.resolve().then(cb).then(resolve, reject).finally(() => drain(name));
+          };
+          if (held.has(name)) queues.set(name, [...(queues.get(name) ?? []), start]);
+          else start();
+        }),
+    };
+    try {
+      render(
+        <ProfileProvider>
+          <Probe />
+        </ProfileProvider>,
+      );
+      // hold the lock: the deletion's queued purge waits behind it
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const holder = (navigator as unknown as { locks: { request: (n: string, cb: () => Promise<unknown>) => Promise<unknown> } }).locks.request(
+        'gambit.mistakeLab.v1',
+        async () => {
+          await gate;
+        },
+      );
+      deleteProbe!('g1'); // memory updated; the durable write + queued purge follow
+      // while the purge is queued, the game is RE-IMPORTED durably (a backup
+      // merge or an emergency import landing before the purge runs)
+      await new Promise((r) => setTimeout(r, 30));
+      const durable = JSON.parse(localStorage.getItem('gambit.profile') ?? '{}');
+      // NOTE: the durable write may have already landed (no lock on it) —
+      // re-add the game explicitly to model the re-import
+      if (!(durable.games ?? []).some((g: { id: string }) => g.id === 'g1')) {
+        durable.games = [...(durable.games ?? []), ...JSON.parse(localStorage.getItem('gambit.profile') ? '[]' : '[]')];
+        durable.games = [
+          ...(durable.games ?? []),
+          { id: 'g1', date: 1, mode: 'ai', timeControl: { id: '10+0', label: '10 min', category: 'Rapid', minutes: 10, increment: 0 }, playerColor: 'w', opponentName: 'Engine', opponentRating: 1200, result: 'win', reason: 'checkmate', moves: ['e4'], pgn: '1. e4', ratingBefore: 1200, ratingAfter: 1216 },
+        ];
+        localStorage.setItem('gambit.profile', JSON.stringify(durable));
+      }
+      release();
+      await holder;
+      await new Promise((r) => setTimeout(r, 30));
+      // the re-imported LIVE game keeps its drills and progress
+      const lab = loadLab();
+      expect(lab.exercises).toHaveLength(1);
+      expect(lab.exercises[0].id).toBe('g1:2');
+    } finally {
+      delete (navigator as unknown as { locks?: unknown }).locks;
+    }
+  });
+
   it('a game whose deletion write FAILED keeps its drills (the durable list is not authoritative then)', async () => {
     render(
       <ProfileProvider>

@@ -75,7 +75,17 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
       if (prev) {
         const removed = [...prev].filter((id) => !durableIds.has(id));
         if (removed.length > 0) {
-          void mutateLab((lab) => purgeGames(lab, removed));
+          void mutateLab((lab) => {
+            // RE-CHECK inside the lock against the CURRENT durable profile:
+            // a queued purge must not run after the game was re-imported or
+            // restored — a live game keeps its drills and progress
+            const now = loadJSON<{ games?: { id?: unknown }[] }>('profile', {} as { games?: { id?: unknown }[] });
+            if (!now || !Array.isArray(now.games)) return lab;
+            const live = new Set(now.games.map((g) => (g && typeof g === 'object' && typeof g.id === 'string' ? g.id : '')).filter(Boolean));
+            const stillGone = removed.filter((id) => !live.has(id));
+            if (stillGone.length === 0) return lab; // everything is live again — purge nothing
+            return purgeGames(lab, stillGone);
+          });
         }
       }
     } else {
