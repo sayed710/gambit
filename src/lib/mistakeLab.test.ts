@@ -399,6 +399,55 @@ describe('sessions (resumable)', () => {
     expect(loaded.exercises.map((x) => x.id)).toEqual([good.id]); // ONLY the valid one survives
   });
 
+  it('ADVERSARIAL: a legal-but-NONCANONICAL persisted answer is quarantined (exact-SAN grading)', () => {
+    const { rec, report } = gameWithMistake();
+    const [good] = harvestFromGame(rec, report, NOW).exercises;
+    // Re8 IS legal from this back-rank position, but the canonical SAN is
+    // 'Re8#': grading is exact-SAN, so the stored unsuffixed form could
+    // never be solved by correct play. The harvest boundary already rejects
+    // it — persisted exercises must enforce the SAME canonical contract
+    const mateFen = '6k1/5ppp/8/8/8/8/8/4R2K w - - 0 1';
+    const noncanonical: LabExercise = { ...good, id: 'bad-noncanonical', fenBefore: mateFen, bestSan: 'Re8' };
+    const canonicalControl: LabExercise = { ...good, id: 'good-canonical', fenBefore: mateFen, bestSan: 'Re8#' };
+    const state: MistakeLabState = { ...emptyLabState(), exercises: [noncanonical, canonicalControl] };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(state));
+    const loaded = loadLab();
+    // ONLY the canonically-spelled answer survives; the control keeps everything
+    expect(loaded.exercises.map((x) => x.id)).toEqual(['good-canonical']);
+    expect(loaded.exercises[0].bestSan).toBe('Re8#');
+  });
+
+  it('ADVERSARIAL: malformed NON-ESSENTIAL fields are normalized, not fatal (rendering safety)', () => {
+    const { rec, report } = gameWithMistake();
+    const [good] = harvestFromGame(rec, report, NOW).exercises;
+    // the page interpolates opponent and ply DIRECTLY (`vs {opponent} · move
+    // {floor(ply/2)+1}`) — an object opponent used to throw React's
+    // "Objects are not valid as a React child". One normalization boundary
+    // must establish the string/number invariants WITHOUT discarding an
+    // exercise whose ESSENTIAL fields (identity, position, answer) are sound
+    const malformed: LabExercise = {
+      ...good,
+      opponent: { hacked: true } as unknown as string,
+      ply: 'seven' as unknown as number,
+      playedAt: 'long ago' as unknown as number,
+      createdAt: null as unknown as number,
+      attempts: 'many' as unknown as number,
+    };
+    const state: MistakeLabState = { ...emptyLabState(), exercises: [malformed] };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(state));
+    const loaded = loadLab();
+    expect(loaded.exercises).toHaveLength(1); // the exercise SURVIVES
+    const fixed = loaded.exercises[0];
+    expect(fixed.opponent).toBe(''); // safe string — the UI's `||` fallback engages
+    expect(fixed.ply).toBe(0);
+    expect(fixed.playedAt).toBe(0);
+    expect(fixed.createdAt).toBe(0);
+    expect(fixed.attempts).toBe(0);
+    // and the essential fields were untouched
+    expect(fixed.bestSan).toBe(good.bestSan);
+    expect(fixed.fenBefore).toBe(good.fenBefore);
+  });
+
   it('ADVERSARIAL: a FRACTIONAL cursor is recovered honestly (no deadlock, no fake completion)', () => {
     const state = stateWith(['a', 'b', 'c']);
     const corrupted = {
@@ -461,10 +510,12 @@ describe('sessions (resumable)', () => {
     expect(hidden).toEqual(['a', 'b', 'c']);
   });
 
-  it('ADVERSARIAL: a DUPLICATE queue id cannot expose its answer via an earlier result', () => {
-    // corrupted persistence: queue [a, a, b], cursor 1 (the SECOND 'a' is
-    // unresolved), but a result claims 'a' was solved — the duplicate would
-    // let hiddenAnswers treat the unresolved copy as resolved
+  it('ADVERSARIAL: a CONSECUTIVE duplicate of a COMPLETED exercise is skipped — no rewind, no SR re-run', () => {
+    // corrupted persistence: queue [a, a, b], cursor 1 — the player solved
+    // the first 'a' (result a) and the cursor advanced onto a DUPLICATE.
+    // A duplicate of a completed exercise must NOT rewind the session (the
+    // old indexOf re-anchoring served 'a' again at index 0 and dropped the
+    // result) nor cause another SR update: 'a' keeps its result, 'b' is next
     const state = stateWith(['a', 'a', 'b']);
     const corrupted = {
       ...state,
@@ -472,19 +523,95 @@ describe('sessions (resumable)', () => {
         queue: ['a', 'a', 'b'],
         index: 1,
         startedAt: NOW,
-        results: [{ id: 'a', outcome: 'clean' as const }], // for the EARLIER 'a'
+        results: [{ id: 'a', outcome: 'clean' as const }],
         flags: {},
       },
     };
     localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(corrupted));
     const loaded = loadLab();
-    // the duplicate collapses; the cursor re-anchors onto the SAME exercise
-    expect(loaded.session?.queue).toEqual(['a', 'b']);
-    expect(loaded.session?.index).toBe(0);
-    // the corrupt result is DROPPED (it claimed the still-unresolved copy)
-    expect(loaded.session?.results).toEqual([]);
-    // -> 'a' is served UNRESOLVED with its answer masked, no fake completion
-    expect(currentExercise(loaded)?.id).toBe('a');
+    expect(loaded.session?.queue).toEqual(['a', 'b']); // the duplicate collapsed
+    expect(loaded.session?.index).toBe(1); // PAST 'a' — the resolved prefix survived
+    expect(loaded.session?.results).toEqual([{ id: 'a', outcome: 'clean' }]); // kept
+    expect(currentExercise(loaded)?.id).toBe('b'); // next real work, not a rewind
+    // exposure invariant holds: the SERVED exercise carries no bound result
+    expect(loaded.session!.results.some((r) => r.id === 'b')).toBe(false);
+  });
+
+  it('ADVERSARIAL: a NONCONSECUTIVE duplicate at the cursor does not rewind valid progress', () => {
+    // the reviewer's exact reproduction: queue [a, b, a, c], cursor 2, valid
+    // completed results a + b — the old indexOf re-anchoring produced index 0
+    // (serving 'a' AGAIN) and dropped BOTH results
+    const state = stateWith(['a', 'b', 'a', 'c']);
+    const corrupted = {
+      ...state,
+      session: {
+        queue: ['a', 'b', 'a', 'c'],
+        index: 2,
+        startedAt: NOW,
+        results: [
+          { id: 'a', outcome: 'clean' as const },
+          { id: 'b', outcome: 'after-wrong' as const },
+        ],
+        flags: {},
+      },
+    };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(corrupted));
+    const loaded = loadLab();
+    expect(loaded.session?.queue).toEqual(['a', 'b', 'c']);
+    expect(loaded.session?.index).toBe(2); // 'c' — the resolved prefix survived
+    expect(loaded.session?.results).toEqual([
+      { id: 'a', outcome: 'clean' },
+      { id: 'b', outcome: 'after-wrong' },
+    ]);
+    expect(currentExercise(loaded)?.id).toBe('c');
+  });
+
+  it('ADVERSARIAL: queue entries whose exercise was REMOVED are skipped without losing progress', () => {
+    // 'b' was quarantined/removed: queue [a, b(missing), c] with the cursor
+    // ON the missing entry — sanitation must serve 'c' and keep result 'a'
+    const state = stateWith(['a', 'c']); // exercises a and c exist only
+    const corrupted = {
+      ...state,
+      session: {
+        queue: ['a', 'b', 'c'],
+        index: 1,
+        startedAt: NOW,
+        results: [{ id: 'a', outcome: 'assisted' as const }],
+        flags: {},
+      },
+    };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(corrupted));
+    const loaded = loadLab();
+    expect(loaded.session?.queue).toEqual(['a', 'c']);
+    expect(loaded.session?.index).toBe(1);
+    expect(loaded.session?.results).toEqual([{ id: 'a', outcome: 'assisted' }]);
+    expect(currentExercise(loaded)?.id).toBe('c');
+  });
+
+  it('session normalization is IDEMPOTENT — sanitized state re-sanitizes to itself', () => {
+    // duplicates, a null entry and a poisoned duplicate result claim all
+    // converge; running the SAME sanitized state through loadLab again
+    // must change nothing
+    const state = stateWith(['a', 'b', 'c']);
+    const corrupted = {
+      ...state,
+      session: {
+        queue: ['a', 'a', null, 'b', 'a', 'c'],
+        index: 3,
+        startedAt: NOW,
+        results: [
+          { id: 'a', outcome: 'clean' as const },
+          { id: 'b', outcome: 'clean' as const }, // claims the CURRENT exercise — dropped
+          { id: 'b', outcome: 'assisted' as const }, // duplicate claim — dropped
+        ],
+        flags: {},
+      },
+    };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(corrupted));
+    const first = loadLab();
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(first));
+    const second = loadLab();
+    expect(second).toEqual(first);
   });
 
   it('ADVERSARIAL: a NULL queue entry at the cursor does not fake completion', () => {

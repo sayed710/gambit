@@ -208,6 +208,26 @@ describe('MistakeLab page', () => {
     expect(screen.getByText(/Engine moves are hidden/)).toBeTruthy();
   });
 
+  it('REGRESSION: a persisted exercise with MALFORMED rendered fields renders safely (no crash)', () => {
+    // the table interpolates opponent and ply DIRECTLY (`vs {opponent} ·
+    // move {floor(ply/2)+1}`) — an object opponent used to throw React's
+    // "Objects are not valid as a React child". The load-time normalization
+    // boundary must establish the invariants before anything renders
+    const exercise = {
+      ...labExerciseFixture(),
+      opponent: { hacked: true } as unknown as string,
+      ply: 'seven' as unknown as number,
+    };
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({ version: 1, exercises: [exercise], session: null, lastHarvestAt: 1 }),
+    );
+    harness();
+    expect(screen.getByText('Exercises: 1')).toBeTruthy(); // the exercise survived, page intact
+    // normalized opponent ('' -> the '?' fallback) and ply (0 -> move 1)
+    expect(screen.getByText(/vs \? · move 1\./)).toBeTruthy();
+  });
+
   it('a verified UNDERPROMOTION answer is playable (the piece follows the answer)', async () => {
     seedProfile();
     // a real promotion position: white pawn g7, kings apart; g8=N is legal

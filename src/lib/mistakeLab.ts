@@ -114,7 +114,12 @@ function isUsableLabExercise(x: unknown): x is LabExercise {
   // an exercise that can never be completed
   if (position.turn() !== v.side) return false;
   try {
-    if (!position.move(v.bestSan)) return false; // an unplayable answer is unsolvable
+    const attempted = position.move(v.bestSan);
+    // CANONICAL parity with the harvest boundary (same contract): grading
+    // is exact-SAN, so a legal-but-noncanonical stored answer (a dropped
+    // check/mate suffix, long notation) would be an exercise that no
+    // correct play can ever solve
+    if (!attempted || attempted.san !== v.bestSan) return false;
   } catch {
     return false;
   }
@@ -129,6 +134,17 @@ function normalizeState(raw: unknown): MistakeLabState {
     .filter(isUsableLabExercise)
     .map((x) => ({
       ...x,
+      // THE normalization boundary for every rendered or arithmetically
+      // consumed field: the UI interpolates opponent and ply directly
+      // (`vs {opponent} · move {floor(ply/2)+1}`), so a malformed
+      // object/array value here would throw "Objects are not valid as a
+      // React child" or render NaN. Non-essential fields are safely
+      // normalized (the exercise survives); only ESSENTIAL fields
+      // (identity, position, answer) quarantine via isUsableLabExercise.
+      opponent: typeof x.opponent === 'string' ? x.opponent : '',
+      ply: typeof x.ply === 'number' && Number.isInteger(x.ply) && x.ply >= 0 ? x.ply : 0,
+      playedAt: typeof x.playedAt === 'number' && Number.isFinite(x.playedAt) ? x.playedAt : 0,
+      createdAt: typeof x.createdAt === 'number' && Number.isFinite(x.createdAt) ? x.createdAt : 0,
       attempts: typeof x.attempts === 'number' ? x.attempts : 0,
       solved: typeof x.solved === 'number' ? x.solved : 0,
       lastPracticed: typeof x.lastPracticed === 'number' ? x.lastPracticed : null,
@@ -348,32 +364,37 @@ export function sanitizeSession(
   let index: number;
   let results: { id: string; outcome: LabOutcome }[];
   if (rawIndex !== null) {
-    // the cursor names an exercise in the ORIGINAL persisted queue —
-    // re-anchor it onto the deduplicated queue. FIRST decide whether the
-    // cursor ran past the ORIGINAL queue (genuinely completed) — only then
-    // read its entry: a malformed IN-RANGE entry (null/garbage) is not a
-    // completion, the next surviving exercise must still be served
-    const rawQueue = Array.isArray(session.queue) ? session.queue : [];
-    if (rawIndex >= rawQueue.length) {
-      index = queue.length; // past the original queue: completed
-    } else {
-      const currentId = rawQueue[rawIndex];
-      if (typeof currentId === 'string' && queue.includes(currentId)) {
-        index = queue.indexOf(currentId);
-      } else {
-        const next = rawQueue.slice(rawIndex + 1).find((id) => queue.includes(id));
-        index = next !== undefined ? queue.indexOf(next) : queue.length;
+    // the cursor names a POSITION in the ORIGINAL persisted queue — the
+    // authoritative progress marker. RESOLVED = every valid id at an
+    // original position BEFORE the cursor; a later DUPLICATE of such an id
+    // is spurious leftover work that must be SKIPPED, never re-served
+    // (re-serving it would rewind the session and double-update its SR)
+    const rawQueue: unknown[] = Array.isArray(session.queue) ? session.queue : [];
+    const resolvedIds = new Set<string>();
+    for (let i = 0; i < rawIndex && i < rawQueue.length; i++) {
+      const id = rawQueue[i];
+      if (typeof id === 'string' && ids.has(id)) resolvedIds.add(id);
+    }
+    // the current exercise is the FIRST valid id at/after the cursor that
+    // is not already resolved — malformed entries and duplicates of
+    // resolved work are passed over; none left means the session completed
+    let currentId: string | null = null;
+    for (let i = rawIndex; i < rawQueue.length; i++) {
+      const id = rawQueue[i];
+      if (typeof id === 'string' && ids.has(id) && !resolvedIds.has(id)) {
+        currentId = id;
+        break;
       }
     }
-    index = Math.max(0, Math.min(index, queue.length));
+    index = currentId !== null ? queue.indexOf(currentId) : queue.length;
     // results may only claim exercises genuinely COMPLETED before the
     // cursor — a corrupted entry naming the current unresolved exercise
     // would otherwise unmask its answer in the exercise table
-    const resolvedIds = new Set(queue.slice(0, index));
+    const anchorIds = new Set(queue.slice(0, index));
     const seen = new Set<string>();
     results = [];
     for (const r of rawResults) {
-      if (!resolvedIds.has(r.id) || seen.has(r.id)) continue;
+      if (!anchorIds.has(r.id) || seen.has(r.id)) continue;
       seen.add(r.id);
       results.push(r);
     }
