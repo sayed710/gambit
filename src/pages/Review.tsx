@@ -838,7 +838,7 @@ export default function Review() {
                 </button>
                 <button
                   className="btn btn-ghost btn-sm mt-2"
-                  onClick={() => {
+                  onClick={async () => {
                     if (!report || !record) return;
                     // the SHARED reconciliation contract, scoped to this one
                     // game: refreshed reports update/remove stale exercises,
@@ -846,7 +846,7 @@ export default function Review() {
                     // unverifiable report changes nothing. The counts come
                     // from the LAST applied attempt (retries overwrite them).
                     let counts = { added: 0, updated: 0, changed: 0, removed: 0, rejected: false, reason: undefined as string | undefined };
-                    const res = mutateLab((lab) => {
+                    const res = await mutateLab((lab) => {
                       const r = sendGameToLab(lab, record, report, Date.now());
                       counts = { added: r.added, updated: r.updated, changed: r.changed, removed: r.removed, rejected: r.rejected, reason: r.reason };
                       return r.state;

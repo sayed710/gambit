@@ -18,6 +18,7 @@ import {
   type SectionName,
 } from './format';
 import type { ParsedBackup } from './validate';
+import { withLabLock } from '../mistakeLab';
 
 type StorageMap = Record<string, string | null>;
 
@@ -87,7 +88,7 @@ export function verifySnapshotRestored(snap: StorageMap): RollbackReport {
   return { ok: failed.size === 0, failedKeys: [...failed] };
 }
 
-export function rollbackToDetailed(snap: StorageMap): RollbackReport {
+function rollbackToDetailedUnlocked(snap: StorageMap): RollbackReport {
   const failed = new Set<string>();
   // 1) remove allowlisted keys that did not exist before the restore
   const wanted = new Set(Object.keys(snap));
@@ -116,9 +117,7 @@ export function rollbackToDetailed(snap: StorageMap): RollbackReport {
   return { ok: failed.size === 0, failedKeys: [...failed] };
 }
 
-export function rollbackTo(snap: StorageMap): void {
-  rollbackToDetailed(snap);
-}
+
 
 /** All allowlisted keys that exist right now (reviews included). */
 function currentAllowlistedKeys(): string[] {
@@ -128,6 +127,33 @@ function currentAllowlistedKeys(): string[] {
     if (key && isAllowlistedKey(key)) out.push(key);
   }
   return out;
+}
+
+/** Every restore/rollback/recovery path takes the SAME lab lock as the
+    app's lab mutations: a restore's wholesale lab write and a concurrent
+    tab's training mutation are SERIALIZED, never interleaved. */
+export async function restoreReplace(parsed: ParsedBackup): Promise<RestoreResult> {
+  return withLabLock(() => Promise.resolve(restoreReplaceUnlocked(parsed)));
+}
+
+export async function restoreMerge(parsed: ParsedBackup): Promise<RestoreResult> {
+  return withLabLock(() => Promise.resolve(restoreMergeUnlocked(parsed)));
+}
+
+export async function rollbackToDetailed(snap: StorageMap): Promise<RollbackReport> {
+  return withLabLock(() => Promise.resolve(rollbackToDetailedUnlocked(snap)));
+}
+
+export async function rollbackTo(snap: StorageMap): Promise<void> {
+  await rollbackToDetailed(snap);
+}
+
+export async function applyRecoverySnapshot(rec: RecoverySnapshot): Promise<RollbackReport> {
+  return rollbackToDetailed(rec.data);
+}
+
+export async function rollbackToSync(snap: StorageMap): Promise<void> {
+  await rollbackToDetailed(snap);
 }
 
 export function isAllowlistedKey(key: string): boolean {
@@ -230,9 +256,7 @@ export function loadRecoverySnapshot(): RecoverySnapshot | null {
 }
 
 /** Put the interrupted restore's pre-restore state back (user action). */
-export function applyRecoverySnapshot(rec: RecoverySnapshot): RollbackReport {
-  return rollbackToDetailed(rec.data);
-}
+
 
 export interface RestoreResult {
   mode: 'replace' | 'merge';
@@ -259,7 +283,7 @@ function assertNoPendingRecovery(): void {
   if (loadRecoverySnapshot() !== null) throw new RecoveryPendingError();
 }
 
-export function restoreReplace(parsed: ParsedBackup): RestoreResult {
+function restoreReplaceUnlocked(parsed: ParsedBackup): RestoreResult {
   assertNoPendingRecovery();
   const snap = snapshotAll();
   persistRecoverySnapshot(snap, 'replace'); // durable BEFORE any mutation
@@ -305,7 +329,7 @@ export function restoreReplace(parsed: ParsedBackup): RestoreResult {
     return summarize('replace', applied, removed);
   } catch (e) {
     if (e instanceof RecoveryPendingError) throw e;
-    const report = rollbackToDetailed(snap);
+    const report = rollbackToDetailedUnlocked(snap);
     if (report.ok) {
       // rollback fully verified by read-back — the durable snapshot is
       // no longer needed and is discarded
@@ -397,7 +421,7 @@ function trainingIsInitial(t: unknown): boolean {
  *   current one wins, an incoming one only seeds an empty lab.
  * - settings / activeGame / lastConfig: existing kept.
  */
-export function restoreMerge(parsed: ParsedBackup): RestoreResult {
+function restoreMergeUnlocked(parsed: ParsedBackup): RestoreResult {
   assertNoPendingRecovery();
   const snap = snapshotAll();
   persistRecoverySnapshot(snap, 'merge'); // durable BEFORE any mutation
@@ -519,7 +543,7 @@ export function restoreMerge(parsed: ParsedBackup): RestoreResult {
     return summarize('merge', applied, []);
   } catch (e) {
     if (e instanceof RecoveryPendingError) throw e;
-    const report = rollbackToDetailed(snap);
+    const report = rollbackToDetailedUnlocked(snap);
     if (report.ok) {
       discardRecoverySnapshot();
       if (e instanceof RestoreError) throw e;

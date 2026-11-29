@@ -26,6 +26,7 @@ import {
   type LabExercise,
   type LabOutcome,
   type MistakeLabState,
+  type MutateResult,
 } from '../lib/mistakeLab';
 
 /* ============================================================
@@ -55,7 +56,7 @@ function LabRunner({
 }: {
   exercise: LabExercise;
   state: MistakeLabState;
-  mutate: (op: (lab: MistakeLabState) => MistakeLabState) => { ok: boolean };
+  mutate: (op: (lab: MistakeLabState) => MistakeLabState) => Promise<MutateResult>;
   onResolved: (exercise: LabExercise, outcome: LabOutcome) => void;
 }) {
   const meta = CLASSIFICATION_META[exercise.classification];
@@ -68,41 +69,54 @@ function LabRunner({
   const assistedRef = useRef(persistedFlags.assisted);
   const firstTryRef = useRef(persistedFlags.firstTry);
   const resolvedRef = useRef(false);
+  // the session identity + exercise content this board was mounted FOR — a
+  // new session (same exercise id) or reconciled content is NOT this board's
+  const mountedFor = useRef<{ startedAt: number; exercise: LabExercise }>({
+    startedAt: state.session?.startedAt ?? -1,
+    exercise,
+  });
 
   const persistFlags = useCallback(() => {
-    // through the cross-tab-safe path — rebased on the durable state
-    mutate((lab) => markFlags(lab, exercise.id, { assisted: assistedRef.current, firstTry: firstTryRef.current }));
+    // through the cross-tab-safe path — rebased on the durable state, and
+    // guarded against leaking into a session this board was never mounted for
+    void mutate((lab) => markFlags(lab, exercise.id, { assisted: assistedRef.current, firstTry: firstTryRef.current }, { startedAt: mountedFor.current.startedAt }));
   }, [exercise.id, mutate]);
 
   const settle = useCallback(() => {
       if (resolvedRef.current) return; // exactly once, even under rapid repeats
-      // THE guarded completion: the operation verifies — against the
-      // FRESHLY READ durable state — that this board's exercise is still
-      // the session's current one (another tab may have advanced, resolved
-      // or removed it), and the outcome is derived from the FRESH persisted
-      // flags merged with this attempt's local ones (another tab's wrong
-      // guess or hint on the same exercise must count — never a fake clean)
-      let landed: LabOutcome | null = null;
-      const res = mutate((lab) => {
-        const current = currentExercise(lab);
-        if (!current || current.id !== exercise.id) return lab; // stale board — nothing to grade
+      resolvedRef.current = true; // INTENT — released again if the commit fails
+      // THE guarded completion: the LIB verifies — inside the fresh-read
+      // mutation — the session identity, the exercise identity AND its
+      // content (a new session with the same id, or reconciled content,
+      // grades NOTHING); the outcome derives from the FRESH persisted flags
+      // merged with this attempt's local ones. `committed` is TRUE only
+      // when THIS operation durably landed — never on a no-op retry.
+      let derived: LabOutcome | null = null;
+      void mutate((lab) => {
+        derived = null; // each attempt owns its capture — a failed attempt's outcome never survives
         const fresh = lab.session?.flags?.[exercise.id] ?? { assisted: false, firstTry: true };
         const outcome: LabOutcome = fresh.assisted || assistedRef.current ? 'assisted' : fresh.firstTry && firstTryRef.current ? 'clean' : 'after-wrong';
-        landed = outcome;
-        return completeCurrent(lab, outcome, Date.now());
+        const next = completeCurrent(lab, outcome, Date.now(), mountedFor.current);
+        if (next !== lab) derived = outcome; // the guard accepted and the completion applied
+        return next;
+      }).then((res) => {
+        if (res.ok && res.committed && derived !== null) {
+          const outcome: LabOutcome = derived;
+          resolvedRef.current = true;
+          onResolved(exercise, outcome);
+          playSound(outcome === 'clean' ? 'win' : 'click');
+          return;
+        }
+        resolvedRef.current = false; // this attempt did NOT commit — allow another
+        if (!res.ok) {
+          setFeedback('Could not save this result — storage rejected the write. The storage banner has details; try again.');
+        } else {
+          // committed===false: a no-op — the durable session moved on (or the
+          // exercise changed) while this board was open; the page state was
+          // already refreshed from the durable truth
+          setFeedback('This session changed elsewhere — the board was refreshed to match.');
+        }
       });
-      if (!res.ok || landed === null) {
-        // the durable state did not change (storage failure or a concurrent
-        // tab moved on): do NOT present the outcome as recorded — surface
-        // the failure and allow another attempt
-        resolvedRef.current = false;
-        setFeedback('Could not save this result — storage rejected the write. The storage banner has details; try again.');
-        return;
-      }
-      resolvedRef.current = true;
-      const outcome: LabOutcome = landed;
-      onResolved(exercise, outcome);
-      playSound(outcome === 'clean' ? 'win' : 'click');
     },
     [exercise, mutate, onResolved],
   );
@@ -288,8 +302,8 @@ export default function MistakeLab() {
 
   // THE cross-tab-safe mutation path: every durable change is applied to a
   // freshly read state and saved through the generation check
-  const mutate = useCallback((op: (lab: MistakeLabState) => MistakeLabState) => {
-    const res = mutateLab(op);
+  const mutate = useCallback(async (op: (lab: MistakeLabState) => MistakeLabState) => {
+    const res = await mutateLab(op);
     setState(res.state);
     return res;
   }, []);
@@ -323,12 +337,12 @@ export default function MistakeLab() {
     [session, sessionDone],
   );
 
-  const sync = () => {
+  const sync = async () => {
     // the shared reconciliation contract over the FULL profile — applied to
     // a freshly read state through the cross-tab-safe path; the note is
     // built from the LAST applied attempt (retries overwrite the capture)
     let note: string | null = null;
-    const res = mutate((lab) => {
+    const res = await mutate((lab) => {
       const result = harvestAll(profile, lab, Date.now());
       if (result.gamesScanned === 0) {
         note = 'No reviewed games found — run a Review on a finished game first. The Lab only uses verified analysis.';

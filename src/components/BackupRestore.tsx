@@ -123,7 +123,7 @@ export default function BackupRestore() {
     setResult('Emergency game imported AND verified in durable storage. Recovered games are records-only: your rating was not recalculated.');
   }
 
-  function confirmRestore() {
+  async function confirmRestore() {
     if (!parsed) return;
     if (loadRecoverySnapshot() !== null) {
       setResult('An interrupted restore is still waiting. Recover it or choose "Keep current data" above before restoring again.');
@@ -131,7 +131,7 @@ export default function BackupRestore() {
       return;
     }
     try {
-      const res = mode === 'replace' ? restoreReplace(parsed) : restoreMerge(parsed);
+      const res = await (mode === 'replace' ? restoreReplace(parsed) : restoreMerge(parsed));
       const added = res.applied.length;
       setResult(
         `${mode === 'replace' ? 'Replaced' : 'Merged'} ${added} section${added === 1 ? '' : 's'} · ${res.gamesAfter} games · ${res.reviewsAfter} reviewed — verified.`,
@@ -165,8 +165,9 @@ export default function BackupRestore() {
               className="btn btn-primary btn-sm"
               onClick={() => {
                 setRecoveryError(null);
+                void (async () => {
                 try {
-                  const report = applyRecoverySnapshot(interruptedRestore);
+                  const report = await applyRecoverySnapshot(interruptedRestore);
                   if (!report.ok) {
                     // snapshot KEPT — the user can retry after freeing space
                     setRecoveryError(`Recovery could not fully restore: ${report.failedKeys.join(', ')}. The recovery snapshot has been kept — resolve the failing keys (e.g. free storage) and try again.`);
@@ -185,6 +186,7 @@ export default function BackupRestore() {
                 } catch (e) {
                   setRecoveryError(`Recovery failed with a storage error: ${(e as Error).message}. The recovery snapshot has been kept.`);
                 }
+                })();
               }}
             >
               Recover pre-restore data

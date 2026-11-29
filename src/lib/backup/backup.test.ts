@@ -182,7 +182,7 @@ function seedPopulated() {
 }
 
 describe('backup export', () => {
-  it('exports an empty application honestly', () => {
+  it('exports an empty application honestly', async () => {
     const b = buildBackup({ now: new Date('2026-10-24T10:00:00Z') });
     expect(b.envelope.app).toBe('gambit');
     expect(b.envelope.format).toBe(BACKUP_FORMAT_VERSION);
@@ -192,7 +192,7 @@ describe('backup export', () => {
     expect(Object.keys(b.envelope.sections).sort()).toEqual([...ALL_SECTIONS].sort());
   });
 
-  it('exports a populated application with all domains and integrity', () => {
+  it('exports a populated application with all domains and integrity', async () => {
     seedPopulated();
     const b = buildBackup({ now: new Date('2026-10-24T10:00:00Z') });
     const s = b.envelope.sections;
@@ -206,7 +206,7 @@ describe('backup export', () => {
     expect(noReviews.envelope.sections.reviews).toBeUndefined();
   });
 
-  it('exports raw stored values without rewriting them', () => {
+  it('exports raw stored values without rewriting them', async () => {
     seedPopulated();
     const raw = JSON.parse(localStorage.getItem('gambit.repertoire.v1')!);
     const sections = collectSections();
@@ -215,7 +215,7 @@ describe('backup export', () => {
 });
 
 describe('backup round-trip (replace)', () => {
-  it('a PARTIAL export (many sections absent) survives its own checksum round-trip', () => {
+  it('a PARTIAL export (many sections absent) survives its own checksum round-trip', async () => {
     // browser-QA regression: canonicalJson once emitted "key":null for
     // undefined sections, which JSON.stringify drops — the file then
     // failed its own checksum on import
@@ -224,7 +224,7 @@ describe('backup round-trip (replace)', () => {
     expect(() => parseBackupText(text)).not.toThrow();
   });
 
-  it('restores every domain byte-faithfully into an empty store', () => {
+  it('restores every domain byte-faithfully into an empty store', async () => {
     seedPopulated();
     const before = snapshotAll();
     const text = buildBackup().text;
@@ -232,7 +232,7 @@ describe('backup round-trip (replace)', () => {
     localStorage.setItem('unrelated.other.app', 'stay put');
 
     const parsed = parseBackupText(text);
-    const result = restoreReplace(parsed);
+    const result = await restoreReplace(parsed);
 
     expect(result.mode).toBe('replace');
     for (const [key, value] of Object.entries(before)) {
@@ -242,29 +242,29 @@ describe('backup round-trip (replace)', () => {
     expect(localStorage.getItem('unrelated.other.app')).toBe('stay put'); // unrelated origin keys untouched
   });
 
-  it('preserves game ids, move timings, and cached reviews', () => {
+  it('preserves game ids, move timings, and cached reviews', async () => {
     seedPopulated();
     const text = buildBackup().text;
     localStorage.clear();
-    restoreReplace(parseBackupText(text));
+    await restoreReplace(parseBackupText(text));
     const profile = JSON.parse(localStorage.getItem('gambit.profile')!);
     expect(profile.games[0].id).toBe('g-keep-1');
     expect(profile.games[0].moveTimings[1]).toEqual({ ply: 3, color: 'w', thinkMs: 800, clockBeforeMs: 598000, clockAfterMs: 597200 });
     expect(JSON.parse(localStorage.getItem('gambit.review.g-keep-1')!)).toMatchObject({ accuracy: { w: 96, b: 90 } });
   });
 
-  it('preserves study variation trees and repertoire preferred maps', () => {
+  it('preserves study variation trees and repertoire preferred maps', async () => {
     seedPopulated();
     const text = buildBackup().text;
     localStorage.clear();
-    restoreReplace(parseBackupText(text));
+    await restoreReplace(parseBackupText(text));
     const study = JSON.parse(localStorage.getItem('gambit.studies.v1')!)[0];
     expect(study.chapters[0].tree.moves[0].children[0].san).toBe('e5'); // variation survived
     const rep = JSON.parse(localStorage.getItem('gambit.repertoire.v1')!)[0];
     expect(rep.lines[0].preferred).toEqual({ __root__: 'rn-1' });
   });
 
-  it('round-trips blindfold progress and per-exercise SR scheduling', () => {
+  it('round-trips blindfold progress and per-exercise SR scheduling', async () => {
     seedPopulated();
     localStorage.setItem(
       'gambit.training.v1',
@@ -283,7 +283,7 @@ describe('backup round-trip (replace)', () => {
     );
     const text = buildBackup().text;
     localStorage.clear();
-    restoreReplace(parseBackupText(text));
+    await restoreReplace(parseBackupText(text));
     const training = JSON.parse(localStorage.getItem('gambit.training.v1')!);
     expect(training.blindfold.levels.l1).toEqual({ attempted: 12, solved: 9, lastPracticed: 1792000100000 });
     expect(training.blindfold.scheduling['bf:l1:Opera Game:Nf3']).toMatchObject({ due: 1792900100000, lastResult: 'good' });
@@ -293,11 +293,11 @@ describe('backup round-trip (replace)', () => {
     expect(() => parseBackupText(reseal(bad))).toThrowError(/malformed blindfold SR record/);
   });
 
-  it('preserves SR due dates, motif markers, and practice progress', () => {
+  it('preserves SR due dates, motif markers, and practice progress', async () => {
     seedPopulated();
     const text = buildBackup().text;
     localStorage.clear();
-    restoreReplace(parseBackupText(text));
+    await restoreReplace(parseBackupText(text));
     const training = JSON.parse(localStorage.getItem('gambit.training.v1')!);
     expect(training.repScheduling['rep-1:l-1:rn-1']).toMatchObject({ dueAt: 1792900000000, lastRating: 'good' });
     expect(training.motifGames['g-keep-1']).toBe(1792000003000);
@@ -306,37 +306,37 @@ describe('backup round-trip (replace)', () => {
     expect(practice[0]).toMatchObject({ id: 'p-1', attempts: 2, solved: 1 });
   });
 
-  it('replace prunes reviews that are not in the backup', () => {
+  it('replace prunes reviews that are not in the backup', async () => {
     seedPopulated();
     const text = buildBackup({ includeReviews: false }).text;
     localStorage.setItem('gambit.review.g-keep-1', localStorage.getItem('gambit.review.g-keep-1')!); // exists
     const parsed = parseBackupText(text);
-    const result = restoreReplace(parsed);
+    const result = await restoreReplace(parsed);
     expect(result.removed).toContain('review.g-keep-1');
     expect(localStorage.getItem('gambit.review.g-keep-1')).toBeNull();
   });
 });
 
 describe('merge mode', () => {
-  it('importing the same backup twice never duplicates games, studies, repertoires or practice', () => {
+  it('importing the same backup twice never duplicates games, studies, repertoires or practice', async () => {
     seedPopulated();
     const text = buildBackup().text;
     localStorage.clear();
-    restoreMerge(parseBackupText(text));
+    await restoreMerge(parseBackupText(text));
     const firstCounts = {
       games: JSON.parse(localStorage.getItem('gambit.profile')!).games.length,
       studies: JSON.parse(localStorage.getItem('gambit.studies.v1')!).length,
       reps: JSON.parse(localStorage.getItem('gambit.repertoire.v1')!).length,
       practice: JSON.parse(localStorage.getItem('gambit.practice.v1')!).length,
     };
-    restoreMerge(parseBackupText(text)); // second import of the same file
+    await restoreMerge(parseBackupText(text)); // second import of the same file
     expect(JSON.parse(localStorage.getItem('gambit.profile')!).games.length).toBe(firstCounts.games);
     expect(JSON.parse(localStorage.getItem('gambit.studies.v1')!).length).toBe(firstCounts.studies);
     expect(JSON.parse(localStorage.getItem('gambit.repertoire.v1')!).length).toBe(firstCounts.reps);
     expect(JSON.parse(localStorage.getItem('gambit.practice.v1')!).length).toBe(firstCounts.practice);
   });
 
-  it('merge adds only NEW games and keeps existing profile state (existing wins)', () => {
+  it('merge adds only NEW games and keeps existing profile state (existing wins)', async () => {
     seedPopulated();
     const text = buildBackup().text;
     localStorage.clear();
@@ -365,37 +365,37 @@ describe('merge mode', () => {
         ],
       }),
     );
-    const result = restoreMerge(parseBackupText(text));
+    const result = await restoreMerge(parseBackupText(text));
     expect(result.applied).toContain('profile');
     const profile = JSON.parse(localStorage.getItem('gambit.profile')!);
     expect(profile.rating).toBe(1500); // existing aggregate kept, never summed
     expect(profile.games.map((g: { id: string }) => g.id).sort()).toEqual(['g-keep-1', 'g-local']);
   });
 
-  it('merge seeds training only into a fresh install; never sums SR or motifs', () => {
+  it('merge seeds training only into a fresh install; never sums SR or motifs', async () => {
     seedPopulated();
     const text = buildBackup().text;
     localStorage.clear();
-    restoreMerge(parseBackupText(text));
+    await restoreMerge(parseBackupText(text));
     expect(JSON.parse(localStorage.getItem('gambit.training.v1')!).motifs.fork.opportunities).toBe(6);
     // now a device WITH its own training state: merge must not touch it
     localStorage.setItem(
       'gambit.training.v1',
       JSON.stringify({ version: 1, endgame: {}, repScheduling: { 'x:y:z': { lastRating: 'easy', dueAt: 1, intervalDays: 1, reps: 1 } }, motifs: { fork: { opportunities: 1, found: 0, missed: 1, lastSeen: 1, recentMisses: [] } }, motifGames: {}, adaptive: { queue: [], lastGenerated: null } }),
     );
-    restoreMerge(parseBackupText(text));
+    await restoreMerge(parseBackupText(text));
     const training = JSON.parse(localStorage.getItem('gambit.training.v1')!);
     expect(training.motifs.fork.opportunities).toBe(1); // unchanged, not 7
     expect(training.repScheduling['x:y:z']).toBeDefined();
     expect(training.repScheduling['rep-1:l-1:rn-1']).toBeUndefined(); // not silently combined
   });
 
-  it('merge fills only missing review caches', () => {
+  it('merge fills only missing review caches', async () => {
     seedPopulated();
     const text = buildBackup().text;
     localStorage.clear();
     localStorage.setItem('gambit.review.g-keep-1', JSON.stringify({ reviews: [], evals: [], accuracy: { w: 1, b: 1 }, counts: { w: {}, b: {} }, avgCpl: { w: 0, b: 0 } }));
-    restoreMerge(parseBackupText(text));
+    await restoreMerge(parseBackupText(text));
     expect(JSON.parse(localStorage.getItem('gambit.review.g-keep-1')!).reviews).toEqual([]); // existing kept
   });
 });
@@ -408,7 +408,7 @@ function reseal(envelope: Record<string, unknown>): string {
 }
 
 describe('validation rejects bad files', () => {
-  it('rejects malformed JSON', () => {
+  it('rejects malformed JSON', async () => {
     expect(() => parseBackupText('{not json')).toThrowError(BackupError);
     try {
       parseBackupText('{not json');
@@ -417,7 +417,7 @@ describe('validation rejects bad files', () => {
     }
   });
 
-  it('rejects an unsupported schema version', () => {
+  it('rejects an unsupported schema version', async () => {
     seedPopulated();
     const b = buildBackup();
     const envelope = JSON.parse(b.text);
@@ -425,14 +425,14 @@ describe('validation rejects bad files', () => {
     expect(() => parseBackupText(JSON.stringify(envelope))).toThrowError(/unsupported/i);
   });
 
-  it('rejects corrupted content via checksum mismatch', () => {
+  it('rejects corrupted content via checksum mismatch', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     envelope.sections.profile.rating = 9999; // tampered after export
     expect(() => parseBackupText(JSON.stringify(envelope))).toThrowError(/checksum/i);
   });
 
-  it('rejects illegal FEN and illegal PGN/move lists', () => {
+  it('rejects illegal FEN and illegal PGN/move lists', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     envelope.sections.profile.games[0].moves = ['e4', 'e5', 'Ke9']; // illegal SAN
@@ -444,7 +444,7 @@ describe('validation rejects bad files', () => {
     expect(() => parseBackupText(JSON.stringify(env2))).toThrowError(/FEN/);
   });
 
-  it('rejects prototype-pollution keys', () => {
+  it('rejects prototype-pollution keys', async () => {
     seedPopulated();
     // inject an OWN "__proto__" property via string surgery — JSON.parse
     // creates it as an own key, exactly like an attacker-supplied file
@@ -456,7 +456,7 @@ describe('validation rejects bad files', () => {
     expect(() => parseBackupText(text)).toThrowError(/forbidden/i);
   });
 
-  it('accepts missing optional legacy sections (library, reviews, session)', () => {
+  it('accepts missing optional legacy sections (library, reviews, session)', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     delete envelope.sections.library;
@@ -467,7 +467,7 @@ describe('validation rejects bad files', () => {
     expect(previewBackup(parsed).practiceItems).toBe(1);
   });
 
-  it('accepts legacy games without optional fields (timings, pgn)', () => {
+  it('accepts legacy games without optional fields (timings, pgn)', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     const game = envelope.sections.profile.games[0];
@@ -479,7 +479,7 @@ describe('validation rejects bad files', () => {
 });
 
 describe('failure recovery', () => {
-  it('detects a quota failure and rolls the whole restore back', () => {
+  it('detects a quota failure and rolls the whole restore back', async () => {
     seedPopulated();
     const text = buildBackup().text;
     localStorage.clear();
@@ -496,7 +496,7 @@ describe('failure recovery', () => {
       return realSet.call(this, key, value);
     };
     try {
-      expect(() => restoreReplace(parseBackupText(text))).toThrowError(/quota|rolled back/);
+      await expect(restoreReplace(parseBackupText(text))).rejects.toThrowError(/quota|rolled back/);
     } finally {
       Storage.prototype.setItem = realSet;
     }
@@ -505,7 +505,7 @@ describe('failure recovery', () => {
     expect(calls).toBeGreaterThan(0);
   });
 
-  it('detects a silent write failure (read-back mismatch) and rolls back', () => {
+  it('detects a silent write failure (read-back mismatch) and rolls back', async () => {
     seedPopulated();
     const text = buildBackup().text;
     localStorage.clear();
@@ -515,7 +515,7 @@ describe('failure recovery', () => {
       return r;
     };
     try {
-      expect(() => restoreReplace(parseBackupText(text))).toThrowError(/verification failed/i);
+      await expect(restoreReplace(parseBackupText(text))).rejects.toThrowError(/verification failed/i);
     } finally {
       Storage.prototype.setItem = realSet;
     }
@@ -523,14 +523,14 @@ describe('failure recovery', () => {
     expect(localStorage.getItem('gambit.settings')).toBeNull();
   });
 
-  it('rollbackTo reinstates removed keys and values', () => {
+  it('rollbackTo reinstates removed keys and values', async () => {
     localStorage.setItem('gambit.profile', 'keep-me');
     localStorage.setItem('gambit.review.gone', 'gone-value');
     const snap = snapshotAll();
     localStorage.removeItem('gambit.profile');
     localStorage.removeItem('gambit.review.gone');
     localStorage.setItem('gambit.settings', 'new');
-    rollbackTo(snap);
+    await rollbackTo(snap);
     expect(localStorage.getItem('gambit.profile')).toBe('keep-me');
     expect(localStorage.getItem('gambit.review.gone')).toBe('gone-value');
     expect(localStorage.getItem('gambit.settings')).toBeNull();
@@ -538,7 +538,7 @@ describe('failure recovery', () => {
 });
 
 describe('zero-move finished games (real lifecycle)', () => {
-  it('a game resigned before the first move round-trips', () => {
+  it('a game resigned before the first move round-trips', async () => {
     // produced by the real Play.tsx lifecycle: resign() before any move
     // => moves: [], pgn: '', result/reason set
     const resigned = {
@@ -559,13 +559,13 @@ describe('zero-move finished games (real lifecycle)', () => {
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1180, games: [resigned] }));
     const text = buildBackup().text;
     localStorage.clear();
-    const result = restoreReplace(parseBackupText(text));
+    const result = await restoreReplace(parseBackupText(text));
     expect(result.gamesAfter).toBe(1);
     const profile = JSON.parse(localStorage.getItem('gambit.profile')!);
     expect(profile.games[0]).toEqual(resigned);
   });
 
-  it('a zero-move game WITHOUT a terminal reason is malformed', () => {
+  it('a zero-move game WITHOUT a terminal reason is malformed', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     envelope.sections.profile.games = [{ id: 'bad', result: 'draw', reason: '', moves: [], pgn: '' }];
@@ -579,7 +579,7 @@ describe('zero-move finished games (real lifecycle)', () => {
 });
 
 describe('integrity enforcement (PR #2 review)', () => {
-  it('rejects a backup with no checksum at all', () => {
+  it('rejects a backup with no checksum at all', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     delete envelope.integrity.checksum;
@@ -591,14 +591,14 @@ describe('integrity enforcement (PR #2 review)', () => {
     }
   });
 
-  it('rejects a checksum that is present but malformed', () => {
+  it('rejects a checksum that is present but malformed', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     envelope.integrity.checksum = 'not-a-fnv';
     expect(() => parseBackupText(JSON.stringify(envelope))).toThrowError(/checksum/);
   });
 
-  it('rejects a payload whose declared size does not match the content', () => {
+  it('rejects a payload whose declared size does not match the content', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     envelope.integrity.bytes = (envelope.integrity.bytes as number) + 999;
@@ -613,7 +613,7 @@ describe('rollback completeness and durable recovery (PR #2 review)', () => {
     return buildBackup().text;
   };
 
-  it('a failed REPLACE after creating a NEW review key removes it on rollback', () => {
+  it('a failed REPLACE after creating a NEW review key removes it on rollback', async () => {
     const text = backupOf();
     localStorage.clear();
     const realSet = Storage.prototype.setItem;
@@ -622,14 +622,14 @@ describe('rollback completeness and durable recovery (PR #2 review)', () => {
       return realSet.call(this, key, value);
     };
     try {
-      expect(() => restoreReplace(parseBackupText(text))).toThrow();
+      await expect(restoreReplace(parseBackupText(text))).rejects.toThrowError();
     } finally {
       Storage.prototype.setItem = realSet;
     }
     expect(localStorage.getItem('gambit.review.g-keep-1')).toBeNull();
   });
 
-  it('a failed MERGE after adding records rolls back to the exact prior key set', () => {
+  it('a failed MERGE after adding records rolls back to the exact prior key set', async () => {
     const text = backupOf();
     localStorage.clear();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1, games: [] }));
@@ -641,7 +641,7 @@ describe('rollback completeness and durable recovery (PR #2 review)', () => {
       return realSet.call(this, key, value);
     };
     try {
-      expect(() => restoreMerge(parseBackupText(text))).toThrow();
+      await expect(restoreMerge(parseBackupText(text))).rejects.toThrowError();
     } finally {
       Storage.prototype.setItem = realSet;
     }
@@ -651,7 +651,7 @@ describe('rollback completeness and durable recovery (PR #2 review)', () => {
     expect(localStorage.getItem('unrelated.foreign')).toBe('keep');
   });
 
-  it('existing DELETED review keys are restored by rollback', () => {
+  it('existing DELETED review keys are restored by rollback', async () => {
     const text = backupOf();
     localStorage.clear();
     localStorage.setItem('gambit.review.g-mine', '{"v":1}');
@@ -661,14 +661,14 @@ describe('rollback completeness and durable recovery (PR #2 review)', () => {
       return realSet.call(this, key, value);
     };
     try {
-      expect(() => restoreReplace(parseBackupText(text))).toThrow();
+      await expect(restoreReplace(parseBackupText(text))).rejects.toThrowError();
     } finally {
       Storage.prototype.setItem = realSet;
     }
     expect(localStorage.getItem('gambit.review.g-mine')).toBe('{"v":1}');
   });
 
-  it('an injected failure DURING rollback is reported, never claimed as unchanged', () => {
+  it('an injected failure DURING rollback is reported, never claimed as unchanged', async () => {
     const text = backupOf();
     localStorage.clear();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 5, games: [] }));
@@ -686,7 +686,7 @@ describe('rollback completeness and durable recovery (PR #2 review)', () => {
     };
     try {
       try {
-        restoreReplace(parseBackupText(text));
+        await restoreReplace(parseBackupText(text));
         expect.unreachable('should have thrown');
       } catch (e) {
         const msg = (e as Error).message;
@@ -699,7 +699,7 @@ describe('rollback completeness and durable recovery (PR #2 review)', () => {
     }
   });
 
-  it('durable recovery: snapshot persists across a simulated crash and restores exactly', () => {
+  it('durable recovery: snapshot persists across a simulated crash and restores exactly', async () => {
     backupOf();
     localStorage.clear();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 777, games: [] }));
@@ -711,7 +711,7 @@ describe('rollback completeness and durable recovery (PR #2 review)', () => {
     const rec = loadRecoverySnapshot();
     expect(rec).not.toBeNull();
     expect(rec!.mode).toBe('replace');
-    const report = applyRecoverySnapshot(rec!);
+    const report = await applyRecoverySnapshot(rec!);
     expect(report.ok).toBe(true);
     expect(localStorage.getItem('gambit.profile')).toBe(JSON.stringify({ rating: 777, games: [] }));
     expect(localStorage.getItem('gambit.review.g-old')).toBe('pre-restore');
@@ -720,10 +720,10 @@ describe('rollback completeness and durable recovery (PR #2 review)', () => {
     expect(loadRecoverySnapshot()).toBeNull();
   });
 
-  it('successful restores discard the recovery marker; the marker never enters a backup', () => {
+  it('successful restores discard the recovery marker; the marker never enters a backup', async () => {
     const text = backupOf();
     localStorage.clear();
-    restoreReplace(parseBackupText(text));
+    await restoreReplace(parseBackupText(text));
     expect(localStorage.getItem(RESTORE_RECOVERY_KEY)).toBeNull();
     const second = JSON.parse(buildBackup().text);
     expect(JSON.stringify(second.sections)).not.toContain('restore.recovery');
@@ -757,7 +757,7 @@ describe('recovery safety (PR #2 final review)', () => {
   }
 
   // 1) write fails during restore AND rollback also fails -> snapshot remains
-  it('1. failed restore + failed rollback keeps the durable snapshot', () => {
+  it('1. failed restore + failed rollback keeps the durable snapshot', async () => {
     const text = backupOf();
     localStorage.clear();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 9, games: [] }));
@@ -774,7 +774,7 @@ describe('recovery safety (PR #2 final review)', () => {
     };
     try {
       try {
-        restoreReplace(parseBackupText(text));
+        await restoreReplace(parseBackupText(text));
         expect.unreachable('should throw');
       } catch (e) {
         expect((e as Error).message).toMatch(/snapshot has been KEPT/i);
@@ -786,14 +786,14 @@ describe('recovery safety (PR #2 final review)', () => {
   });
 
   // 2) manual Recover fails -> snapshot remains
-  it('2. failed manual recovery keeps the snapshot and reports keys', () => {
+  it('2. failed manual recovery keeps the snapshot and reports keys', async () => {
     localStorage.clear();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 9, games: [] }));
     const snap = snapshotAll();
     persistRecoverySnapshot(snap, 'replace');
     localStorage.setItem('gambit.settings', 'mid-restore-garbage');
     const undo = fault({ silentOn: 'gambit.profile' }); // rollback write silently corrupts profile
-    const report = applyRecoverySnapshot(loadRecoverySnapshot()!);
+    const report = await applyRecoverySnapshot(loadRecoverySnapshot()!);
     undo();
     expect(report.ok).toBe(false);
     expect(report.failedKeys).toContain('gambit.profile');
@@ -801,7 +801,7 @@ describe('recovery safety (PR #2 final review)', () => {
   });
 
   // 3) successful manual recovery: snapshot discarded only after verification
-  it('3. verified recovery discards the snapshot exactly once', () => {
+  it('3. verified recovery discards the snapshot exactly once', async () => {
     localStorage.clear();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 3, games: [] }));
     const snap = snapshotAll();
@@ -809,7 +809,7 @@ describe('recovery safety (PR #2 final review)', () => {
     localStorage.setItem('gambit.review.junk', 'x'); // mid-restore key
     localStorage.removeItem('gambit.profile');
     const rec = loadRecoverySnapshot()!;
-    const report = applyRecoverySnapshot(rec);
+    const report = await applyRecoverySnapshot(rec);
     expect(report.ok).toBe(true);
     expect(verifySnapshotRestored(rec.data).ok).toBe(true);
     discardRecoverySnapshot(); // the UI discards only after this proof
@@ -819,26 +819,26 @@ describe('recovery safety (PR #2 final review)', () => {
   });
 
   // 4) silent rollback WRITE failure detected by read-back
-  it('4. silent rollback write failure is detected and reported', () => {
+  it('4. silent rollback write failure is detected and reported', async () => {
     localStorage.clear();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 5, games: [] }));
     const snap = snapshotAll();
     localStorage.setItem('gambit.profile', 'clobbered');
     const undo = fault({ silentOn: 'gambit.profile' });
-    const report = rollbackToDetailed(snap);
+    const report = await rollbackToDetailed(snap);
     undo();
     expect(report.ok).toBe(false);
     expect(report.failedKeys).toContain('gambit.profile');
   });
 
   // 5) silent rollback DELETE failure detected by read-back
-  it('5. silent rollback delete failure is detected and reported', () => {
+  it('5. silent rollback delete failure is detected and reported', async () => {
     localStorage.clear();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 5, games: [] }));
     const snap = snapshotAll(); // taken BEFORE the leftover key appears
     localStorage.setItem('gambit.review.leftover', 'should-be-removed'); // mid-restore creation
     const undo = fault({ silentRemove: /^gambit\.review\./ });
-    const report = rollbackToDetailed(snap);
+    const report = await rollbackToDetailed(snap);
     undo();
     expect(report.ok).toBe(false);
     expect(report.failedKeys).toContain('gambit.review.leftover');
@@ -846,30 +846,30 @@ describe('recovery safety (PR #2 final review)', () => {
   });
 
   // 6) new restore with pending recovery is blocked, snapshot not overwritten
-  it('6. a pending recovery snapshot blocks new restores without touching it', () => {
+  it('6. a pending recovery snapshot blocks new restores without touching it', async () => {
     const text = backupOf();
     localStorage.clear();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 2, games: [] }));
     const snap = snapshotAll();
     persistRecoverySnapshot(snap, 'merge');
     const before = localStorage.getItem(RESTORE_RECOVERY_KEY);
-    expect(() => restoreReplace(parseBackupText(text))).toThrow(/waiting to be recovered/i);
-    expect(() => restoreMerge(parseBackupText(text))).toThrow(/waiting to be recovered/i);
+    await expect(restoreReplace(parseBackupText(text))).rejects.toThrowError(/waiting to be recovered/i);
+    await expect(restoreMerge(parseBackupText(text))).rejects.toThrowError(/waiting to be recovered/i);
     expect(localStorage.getItem(RESTORE_RECOVERY_KEY)).toBe(before); // untouched
   });
 
   // 7) valid restore leaves no recovery marker
-  it('7. a fully successful replace/merge leaves no recovery marker', () => {
+  it('7. a fully successful replace/merge leaves no recovery marker', async () => {
     const text = backupOf();
     localStorage.clear();
-    restoreReplace(parseBackupText(text));
+    await restoreReplace(parseBackupText(text));
     expect(localStorage.getItem(RESTORE_RECOVERY_KEY)).toBeNull();
-    restoreMerge(parseBackupText(text));
+    await restoreMerge(parseBackupText(text));
     expect(localStorage.getItem(RESTORE_RECOVERY_KEY)).toBeNull();
   });
 
   // 8) incorrect integrity section counts rejected
-  it('8. integrity section counts that lie are rejected', () => {
+  it('8. integrity section counts that lie are rejected', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     (envelope.integrity.sectionCounts as Record<string, number>).studies = 99;
@@ -878,7 +878,7 @@ describe('recovery safety (PR #2 final review)', () => {
     expect(() => parseBackupText(JSON.stringify(envelope))).toThrowError(/section counts do not match/i);
   });
 
-  it('8b. non-numeric count values are rejected', () => {
+  it('8b. non-numeric count values are rejected', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     (envelope.integrity.sectionCounts as Record<string, unknown>).profile = 'many';
@@ -888,13 +888,13 @@ describe('recovery safety (PR #2 final review)', () => {
   });
 
   // 9) valid partial backup accepted (counts recalc consistently)
-  it('9. a valid partial backup (few sections) passes count verification', () => {
+  it('9. a valid partial backup (few sections) passes count verification', async () => {
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1, games: [] }));
     expect(() => parseBackupText(buildBackup().text)).not.toThrow();
   });
 
   // 10) pre-existing user data + unrelated keys survive every path
-  it('10. user data and unrelated keys remain correct through failure paths', () => {
+  it('10. user data and unrelated keys remain correct through failure paths', async () => {
     const text = backupOf();
     localStorage.clear();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 42, games: [] }));
@@ -902,7 +902,7 @@ describe('recovery safety (PR #2 final review)', () => {
     localStorage.setItem('foreign.app.key', 'untouchable');
     const undo = fault({ throwOn: 'gambit.training.v1' });
     try {
-      expect(() => restoreReplace(parseBackupText(text))).toThrow();
+      await expect(restoreReplace(parseBackupText(text))).rejects.toThrowError();
     } finally {
       undo();
     }
@@ -913,7 +913,7 @@ describe('recovery safety (PR #2 final review)', () => {
 });
 
 describe('persona fields in backups (engine-personas wave)', () => {
-  it('persona games round-trip with persona + rated metadata intact', () => {
+  it('persona games round-trip with persona + rated metadata intact', async () => {
     seedPopulated();
     const profile = JSON.parse(localStorage.getItem('gambit.profile')!);
     profile.games.push({
@@ -927,7 +927,7 @@ describe('persona fields in backups (engine-personas wave)', () => {
     localStorage.setItem('gambit.profile', JSON.stringify(profile));
     const text = buildBackup().text;
     localStorage.clear();
-    restoreReplace(parseBackupText(text));
+    await restoreReplace(parseBackupText(text));
     const restored = JSON.parse(localStorage.getItem('gambit.profile')!);
     const game = restored.games.find((g: { id: string }) => g.id === 'g-persona');
     expect(game).toMatchObject({ persona: 'blizzard', rated: false, ratingAfter: 1420 });
@@ -937,7 +937,7 @@ describe('persona fields in backups (engine-personas wave)', () => {
     expect(classic.rated).toBeUndefined();
   });
 
-  it('unknown persona values are rejected on import', () => {
+  it('unknown persona values are rejected on import', async () => {
     seedPopulated();
     const envelope = JSON.parse(buildBackup().text);
     envelope.sections.profile.games[0].persona = 'dramaking';
@@ -949,7 +949,7 @@ describe('persona fields in backups (engine-personas wave)', () => {
     }
   });
 
-  it('legacy games without persona fields import unchanged', () => {
+  it('legacy games without persona fields import unchanged', async () => {
     seedPopulated();
     expect(() => parseBackupText(buildBackup().text)).not.toThrow();
   });
@@ -997,7 +997,7 @@ describe('mistake lab backup integration', () => {
     return lab;
   }
 
-  it('EXPORT carries the lab section and counts its exercises', () => {
+  it('EXPORT carries the lab section and counts its exercises', async () => {
     seedLab();
     const b = buildBackup({ now: new Date('2026-11-29T10:00:00Z') });
     expect(b.envelope.sections.mistakeLab).toBeTruthy();
@@ -1005,11 +1005,11 @@ describe('mistake lab backup integration', () => {
     expect(() => parseBackupText(b.text)).not.toThrow();
   });
 
-  it('REPLACE restore recovers the lab across devices (exercises, SR, resumable session) with a monotonic gen', () => {
+  it('REPLACE restore recovers the lab across devices (exercises, SR, resumable session) with a monotonic gen', async () => {
     const lab = seedLab();
     const text = buildBackup().text;
     localStorage.clear(); // a fresh "device"
-    restoreReplace(parseBackupText(text));
+    await restoreReplace(parseBackupText(text));
     const restored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!);
     expect(restored.exercises).toHaveLength(2);
     expect(restored.exercises[0].sr).toMatchObject({ interval: 7, lastResult: 'good' }); // SR progress survives
@@ -1022,28 +1022,28 @@ describe('mistake lab backup integration', () => {
     expect(restored.gen).toBeGreaterThanOrEqual(1);
   });
 
-  it('REPLACE with an OLDER backup (no lab section) removes the lab — documented replace semantics', () => {
+  it('REPLACE with an OLDER backup (no lab section) removes the lab — documented replace semantics', async () => {
     seedLab();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1000, games: [] }));
     const text = buildBackup().text; // no mistakeLab key was seeded via the backup path — profile only + absent lab
     const parsed = JSON.parse(text);
     delete parsed.sections.mistakeLab; // simulate a pre-lab backup
     const resealed = reseal(parsed);
-    restoreReplace(parseBackupText(resealed));
+    await restoreReplace(parseBackupText(resealed));
     expect(localStorage.getItem('gambit.mistakeLab.v1')).toBeNull(); // pruned, not stale-kept
   });
 
-  it('MERGE with an OLDER backup (no lab section) keeps the current lab untouched', () => {
+  it('MERGE with an OLDER backup (no lab section) keeps the current lab untouched', async () => {
     const lab = seedLab();
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1000, games: [] }));
     const text = buildBackup().text;
     const parsed = JSON.parse(text);
     delete parsed.sections.mistakeLab;
-    restoreMerge(parseBackupText(reseal(parsed)));
+    await restoreMerge(parseBackupText(reseal(parsed)));
     expect(JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!)).toEqual(lab); // byte-identical
   });
 
-  it('MERGE unions exercises by id, existing-wins on SR, and keeps the device-local session', () => {
+  it('MERGE unions exercises by id, existing-wins on SR, and keeps the device-local session', async () => {
     const current = seedLab(); // has g1:2 (interval 7) + g2:4 + an active session
     const incoming: Record<string, unknown> = {
       version: 1,
@@ -1059,7 +1059,7 @@ describe('mistake lab backup integration', () => {
     const text = buildBackup().text;
     const parsed = JSON.parse(text);
     parsed.sections.mistakeLab = incoming;
-    restoreMerge(parseBackupText(reseal(parsed)));
+    await restoreMerge(parseBackupText(reseal(parsed)));
     const merged = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!);
     expect(merged.exercises).toHaveLength(3); // 2 current + 1 new
     const kept = merged.exercises.find((x: { id: string }) => x.id === 'g1:2');
@@ -1071,7 +1071,7 @@ describe('mistake lab backup integration', () => {
     expect(merged.gen as number).toBeGreaterThan(current.gen as number); // monotonic across restores
   });
 
-  it('MERGE seeds the resumable session on a device whose lab has none', () => {
+  it('MERGE seeds the resumable session on a device whose lab has none', async () => {
     const lab = seedLab(false); // no session locally
     const incoming: Record<string, unknown> = {
       version: 1,
@@ -1084,13 +1084,13 @@ describe('mistake lab backup integration', () => {
     const text = buildBackup().text;
     const parsed = JSON.parse(text);
     parsed.sections.mistakeLab = incoming;
-    restoreMerge(parseBackupText(reseal(parsed)));
+    await restoreMerge(parseBackupText(reseal(parsed)));
     const merged = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!);
     expect(merged.session).toMatchObject({ queue: ['g1:2'], startedAt: 7 }); // seeded
     expect(merged.gen as number).toBeGreaterThan(lab.gen as number);
   });
 
-  it('VALIDATION rejects a lab section with a noncanonical or unplayable answer', () => {
+  it('VALIDATION rejects a lab section with a noncanonical or unplayable answer', async () => {
     seedLab();
     // a legal-but-NONCANONICAL answer (canonical SAN is 'Re8#'): exact-SAN
     // grading would make it unsolvable — the backup refuses it
@@ -1104,7 +1104,7 @@ describe('mistake lab backup integration', () => {
     expect(() => parseBackupText(reseal(bad2))).toThrowError(/unknown classification/);
   });
 
-  it('a FAILED restore rolls the lab back byte-exact (recovery snapshots cover it)', () => {
+  it('a FAILED restore rolls the lab back byte-exact (recovery snapshots cover it)', async () => {
     seedLab();
     const before = localStorage.getItem('gambit.mistakeLab.v1');
     localStorage.setItem('gambit.profile', JSON.stringify({ rating: 1000, games: [] }));
@@ -1124,14 +1124,14 @@ describe('mistake lab backup integration', () => {
       return realSet.call(this, key, value);
     };
     try {
-      expect(() => restoreReplace(parseBackupText(text))).toThrowError(/quota|rolled back/);
+      await expect(restoreReplace(parseBackupText(text))).rejects.toThrowError(/quota|rolled back/);
     } finally {
       Storage.prototype.setItem = realSet;
     }
     // the lab came back exactly as it was before the failed restore
     expect(localStorage.getItem('gambit.mistakeLab.v1')).toBe(before);
   });
-  it('VALIDATION rejects a FRACTIONAL generation; a valid restore stays writable afterwards', () => {
+  it('VALIDATION rejects a FRACTIONAL generation; a valid restore stays writable afterwards', async () => {
     seedLab();
     const bad = JSON.parse(buildBackup().text);
     (bad.sections.mistakeLab as { gen: number }).gen = 1.5; // would poison every later concurrency check
@@ -1140,12 +1140,12 @@ describe('mistake lab backup integration', () => {
     const lab = seedLab();
     const text = buildBackup().text;
     localStorage.clear();
-    restoreReplace(parseBackupText(text));
-    expect(mutateLab((s) => ({ ...s, lastHarvestAt: 123 })).ok).toBe(true); // writable after the restore
+    await restoreReplace(parseBackupText(text));
+    expect((await mutateLab((s) => ({ ...s, lastHarvestAt: 123 }))).ok).toBe(true); // writable after the restore
     expect(loadLab().gen as number).toBeGreaterThan(lab.gen as number); // the generation chain continues monotonically
   });
 
-  it('VALIDATION rejects duplicate exercise ids WITHIN the backup (no id inflation)', () => {
+  it('VALIDATION rejects duplicate exercise ids WITHIN the backup (no id inflation)', async () => {
     // the strictest of the two remediation options: validation refuses the
     // file outright; the merge’s seen-set remains as defense in depth
     const dup: Record<string, unknown> = labExercise('g9:1', 'g9');
@@ -1162,7 +1162,7 @@ describe('mistake lab backup integration', () => {
     expect(() => parseBackupText(reseal(parsed))).toThrowError(/duplicate exercise id g9:1/);
   });
 
-  it('VALIDATION rejects an exercise whose side disagrees with the position turn (loader parity)', () => {
+  it('VALIDATION rejects an exercise whose side disagrees with the position turn (loader parity)', async () => {
     seedLab();
     const bad = JSON.parse(buildBackup().text);
     // fenBefore is WHITE to move; the exercise claims black — the loader
@@ -1171,7 +1171,7 @@ describe('mistake lab backup integration', () => {
     expect(() => parseBackupText(reseal(bad))).toThrowError(/turn-mismatched/);
   });
 
-  it('VALIDATION rejects sessions referencing missing exercises, stray results, or malformed flags', () => {
+  it('VALIDATION rejects sessions referencing missing exercises, stray results, or malformed flags', async () => {
     seedLab();
     const s1 = JSON.parse(buildBackup().text);
     (s1.sections.mistakeLab.session as { queue: string[] }).queue = ['g1:2', 'ghost:9'];

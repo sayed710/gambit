@@ -199,7 +199,7 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
     // derived data reconciles too: a deleted game's lab exercises (and any
     // session references) leave the Mistake Lab immediately — through the
     // cross-tab-safe mutation path, so a stale tab cannot resurrect them
-    mutateLab((lab) => purgeGame(lab, id));
+    void mutateLab((lab) => purgeGame(lab, id));
   }, []);
 
   const togglePin = useCallback((id: string) => {
@@ -213,7 +213,7 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
     setProfile({ ...DEFAULT_PROFILE, joined: Date.now() });
     // a profile reset clears its derived lab — through the cross-tab-safe
     // mutation path, so a stale tab's later write cannot undo the reset
-    mutateLab(() => emptyLabAfterReset());
+    void mutateLab(() => emptyLabAfterReset());
   }, []);
 
   const value = useMemo(() => ({ profile, recordGame, importGameRecord, recordPuzzle, deleteGame, togglePin, resetAll }), [profile, recordGame, importGameRecord, recordPuzzle, deleteGame, togglePin, resetAll]);

@@ -207,11 +207,56 @@ function diskGen(): number {
   }
 }
 
+/** ------------------------------------------------------------------
+    REAL cross-tab write coordination. localStorage alone cannot serialize
+    writers (check-then-write is not atomic across tabs), so every lab
+    mutation runs inside a Web Locks API mutex on the lab key: a second
+    tab's conflicting mutation WAITS instead of interleaving. Where the API
+    is unavailable (older browsers, jsdom) the fallback is the generation
+    check — best-effort, and NOT silent: it announces itself once.
+    ------------------------------------------------------------------ */
+const LAB_LOCK_NAME = 'gambit.mistakeLab.v1';
+let warnedNoLocks = false;
+
+interface LockManagerLike {
+  request<R>(name: string, callback: () => R | Promise<R>): Promise<R>;
+}
+
+export function webLocksAvailable(): boolean {
+  return typeof navigator !== 'undefined' && !!(navigator as Navigator & { locks?: LockManagerLike }).locks;
+}
+
+/** Run `fn` while holding the lab's cross-tab mutex. Never rejects because
+    of the lock mechanism itself: if the Lock Manager is missing, or the
+    request fails, the fallback runs `fn` under the generation check with a
+    one-time warning (never a silent pretend-atomic path). */
+export function withLabLock<T>(fn: () => T | Promise<T>): Promise<T> {
+  const locks = (typeof navigator !== 'undefined' ? (navigator as Navigator & { locks?: LockManagerLike }).locks : undefined) as
+    | LockManagerLike
+    | undefined;
+  if (locks && typeof locks.request === 'function') {
+    return locks.request(LAB_LOCK_NAME, fn).catch((lockError: unknown) => {
+      // the Lock Manager itself refused (rare) — fall back explicitly
+      if (!warnedNoLocks) {
+        warnedNoLocks = true;
+        console.warn('Web Locks request failed — lab writes fall back to generation checks.', lockError);
+      }
+      return Promise.resolve(fn());
+    });
+  }
+  if (!warnedNoLocks && typeof console !== 'undefined') {
+    warnedNoLocks = true;
+    console.warn('Web Locks API unavailable — lab writes fall back to generation checks (best-effort serialization).');
+  }
+  return Promise.resolve(fn());
+}
+
 /** Verified, generation-checked write (PR-A convention + cross-tab safety).
     A snapshot read BEFORE another tab's write is REJECTED here instead of
     silently overwriting that write — the caller rebases through mutateLab.
+    MUST be called while holding the lab lock (public saveLab wraps it).
     Returns the state that is now durable-truth (caller refreshes from it). */
-export function saveLab(state: MistakeLabState): { ok: boolean; state: MistakeLabState } {
+function saveLabUnlocked(state: MistakeLabState): { ok: boolean; state: MistakeLabState } {
   const current = diskGen();
   if (current !== -1 && state.gen !== current) {
     // stale snapshot: never overwrite newer durable data
@@ -226,27 +271,44 @@ export function saveLab(state: MistakeLabState): { ok: boolean; state: MistakeLa
   return { ok: false, state };
 }
 
-/** THE single write path for every lab mutation. The operation is applied
-    to a FRESHLY READ state and saved through the generation check — an
-    interleaved write from another tab makes the save fail and the operation
-    REBASE onto the newer durable state (bounded retries), so deletions,
-    resets and fresher progress from another tab can never be resurrected.
-    HONESTY NOTE: localStorage offers no cross-tab atomicity (no
-    compare-and-swap) — this is best-effort optimistic concurrency that
-    reconciles or rejects stale writers, NOT a transaction. */
-export function mutateLab(operation: (state: MistakeLabState) => MistakeLabState): { ok: boolean; state: MistakeLabState } {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const current = loadLab();
-    const next = operation(current);
-    if (next === current) return { ok: true, state: current }; // a no-op op: nothing to persist
-    // the generation is WRITE-PATH infrastructure: it is stamped from the
-    // freshly read state, so an operation may build a wholesale-new state
-    // (a profile reset, a restore) without knowing about generations
-    const res = saveLab({ ...next, gen: current.gen });
-    if (res.ok) return res;
-  }
-  // safely rejected after bounded retries — the durable state stands
-  return { ok: false, state: loadLab() };
+/** Locked public write — for whole-state writers that computed their state
+    OUTSIDE a mutation (emergency/legacy paths). Prefer mutateLab. */
+export async function saveLab(state: MistakeLabState): Promise<{ ok: boolean; state: MistakeLabState }> {
+  return withLabLock(() => saveLabUnlocked(state));
+}
+
+export interface MutateResult {
+  ok: boolean;
+  /** TRUE only when THIS operation's content was durably committed. A no-op
+      (the durable state already reflects the op's result, or the op's own
+      guards refused to act on a stale world) commits NOTHING — callers that
+      present success to the user MUST require this flag. */
+  committed: boolean;
+  state: MistakeLabState;
+}
+
+/** THE single write path for every lab mutation. The whole read → operation
+    → generation-checked save runs INSIDE the lab's Web Lock, so two tabs'
+    conflicting mutations are SERIALIZED (the second reads what the first
+    wrote) instead of racing a non-atomic check-then-write. The operation is
+    applied to a freshly read state; a rejected save rebases (bounded
+    retries). The returned `committed` flag distinguishes a genuinely
+    durable commit from a no-op. */
+export async function mutateLab(operation: (state: MistakeLabState) => MistakeLabState): Promise<MutateResult> {
+  return withLabLock(async () => {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const current = loadLab();
+      const next = operation(current);
+      if (next === current) return { ok: true, committed: false, state: current }; // the op acted on nothing durable
+      // the generation is WRITE-PATH infrastructure: it is stamped from the
+      // freshly read state, so an operation may build a wholesale-new state
+      // (a profile reset, a restore) without knowing about generations
+      const res = saveLabUnlocked({ ...next, gen: current.gen });
+      if (res.ok) return { ok: true, committed: true, state: res.state };
+    }
+    // safely rejected after bounded retries — the durable state stands
+    return { ok: false, committed: false, state: loadLab() };
+  });
 }
 
 /* ---------------- harvest ---------------- */
@@ -758,15 +820,42 @@ export function startSession(state: MistakeLabState, now: number): MistakeLabSta
   return { ...state, session: { queue, index: 0, startedAt: now, results: [], flags: {} } };
 }
 
+/** Identity guard for a completion/attempt: the board must be acting on
+    THE session it was mounted for (a NEW session started elsewhere with the
+    same exercise is a different training event), the exercise must still be
+    the session's CURRENT one, and the exercise CONTENT must be unchanged
+    (a reconciled exercise with the same id but a new position/answer is a
+    different decision). A stale board matches none of it and grades
+    nothing. */
+export interface CompletionGuard {
+  /** the session this board was mounted for */
+  startedAt: number;
+  /** the exercise as this board knows it */
+  exercise: LabExercise;
+}
+
+function guardAccepts(state: MistakeLabState, guard: CompletionGuard): boolean {
+  const session = state.session;
+  if (!session || session.startedAt !== guard.startedAt) return false; // no session, or a DIFFERENT session
+  if (session.queue[session.index] !== guard.exercise.id) return false; // not the current exercise anymore
+  const live = state.exercises.find((x) => x.id === guard.exercise.id);
+  if (!live) return false; // the exercise left the lab
+  if (live.fenBefore !== guard.exercise.fenBefore || live.bestSan !== guard.exercise.bestSan) return false; // content changed under us
+  return true;
+}
+
 /** Persist a mid-exercise event (wrong guess, hint, reveal) so a reload
-    cannot reset the attempt's honesty flags. Pure. */
+    cannot reset the attempt's honesty flags. Pure. With a guard, a stale
+    board's flags cannot leak into a session it was never mounted for. */
 export function markFlags(
   state: MistakeLabState,
   id: string,
   patch: { assisted?: boolean; firstTry?: boolean },
+  guard?: { startedAt: number },
 ): MistakeLabState {
   const session = state.session;
   if (!session) return state;
+  if (guard && session.startedAt !== guard.startedAt) return state; // a different (newer) session — do not touch
   const current = session.flags[id] ?? { assisted: false, firstTry: true };
   return {
     ...state,
@@ -786,10 +875,14 @@ export function currentExercise(state: MistakeLabState): LabExercise | null {
 }
 
 /** Advance the session after recording an outcome. Pure. The resolved
-    exercise's in-progress flags are dropped with it. */
-export function completeCurrent(state: MistakeLabState, outcome: LabOutcome, now: number): MistakeLabState {
+    exercise's in-progress flags are dropped with it. With a guard, a stale
+    board (a newer session started elsewhere, an advanced cursor, or an
+    exercise whose content changed) is refused: the state is returned
+    UNCHANGED (object identity preserved — mutateLab reads it as a no-op). */
+export function completeCurrent(state: MistakeLabState, outcome: LabOutcome, now: number, guard?: CompletionGuard): MistakeLabState {
   const session = state.session;
   if (!session) return state;
+  if (guard && !guardAccepts(state, guard)) return state;
   const id = session.queue[session.index];
   if (!id) return state;
   const flags = { ...session.flags };

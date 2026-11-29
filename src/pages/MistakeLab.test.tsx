@@ -74,7 +74,7 @@ afterEach(() => {
 });
 
 describe('MistakeLab page', () => {
-  it('an empty lab states honestly where exercises come from', () => {
+  it('an empty lab states honestly where exercises come from', async () => {
     harness();
     expect(screen.getByText(/Nothing in the lab yet/)).toBeTruthy();
     expect(screen.getByText('Exercises: 0')).toBeTruthy();
@@ -97,7 +97,9 @@ describe('MistakeLab page', () => {
     localStorage.setItem('gambit.review.g1', JSON.stringify(reviewReport()));
     harness();
     fireEvent.click(screen.getByRole('button', { name: 'Sync from reviewed games' }));
+    await waitFor(() => expect(screen.getByText('Exercises: 1')).toBeTruthy()); // the sync is now async (locked write)
     fireEvent.click(screen.getByRole('button', { name: 'Start session (1)' }));
+    await waitFor(() => expect(screen.getByText(/you played/)).toBeTruthy()); // the session start is now async (locked write)
     // the runner presents the REAL decision context
     expect(screen.getByText(/you played/)).toBeTruthy();
     expect(screen.getAllByText('Qh5').length).toBeGreaterThan(0);
@@ -129,7 +131,7 @@ describe('MistakeLab page', () => {
     expect(stored.exercises[0].solved).toBe(1);
   });
 
-  it('an interrupted session resumes exactly where it stopped', () => {
+  it('an interrupted session resumes exactly where it stopped', async () => {
     seedProfile();
     localStorage.setItem('gambit.review.g1', JSON.stringify(reviewReport()));
     // seed a lab store whose session already advanced past exercise 1 of 2
@@ -204,7 +206,7 @@ describe('MistakeLab page', () => {
     await waitFor(() => expect(screen.getByText('Session complete')).toBeTruthy());
   });
 
-  it('the answer column is HIDDEN for queued exercises during a session', () => {
+  it('the answer column is HIDDEN for queued exercises during a session', async () => {
     seedProfile();
     localStorage.setItem('gambit.review.g1', JSON.stringify(reviewReport()));
     const exercise = labExerciseFixture();
@@ -224,7 +226,7 @@ describe('MistakeLab page', () => {
     expect(screen.getByText(/Engine moves are hidden/)).toBeTruthy();
   });
 
-  it('REGRESSION: a persisted exercise with MALFORMED rendered fields renders safely (no crash)', () => {
+  it('REGRESSION: a persisted exercise with MALFORMED rendered fields renders safely (no crash)', async () => {
     // the table interpolates opponent and ply DIRECTLY (`vs {opponent} ·
     // move {floor(ply/2)+1}`) — an object opponent used to throw React's
     // "Objects are not valid as a React child". The load-time normalization
@@ -276,7 +278,7 @@ describe('MistakeLab page', () => {
     expect(after.exercises.find((x: { id: string }) => x.id === 'g1:2').attempts).toBe(1);
   });
 
-  it('the hint names the moving PIECE and its starting square, never the destination', () => {
+  it('the hint names the moving PIECE and its starting square, never the destination', async () => {
     const exercise = labExerciseFixture(); // best Nf3 from the e4/e5 position
     localStorage.setItem(
       'gambit.mistakeLab.v1',
@@ -326,7 +328,9 @@ describe('MistakeLab page', () => {
     localStorage.setItem('gambit.review.g1', JSON.stringify(reviewReport()));
     harness();
     fireEvent.click(screen.getByRole('button', { name: 'Sync from reviewed games' }));
+    await waitFor(() => expect(screen.getByText('Exercises: 1')).toBeTruthy()); // the sync is now async (locked write)
     fireEvent.click(screen.getByRole('button', { name: 'Start session (1)' }));
+    await waitFor(() => expect(screen.getByText(/you played/)).toBeTruthy()); // the session start is now async (locked write)
     // storage rejects the lab write
     const realSet = Storage.prototype.setItem;
     Storage.prototype.setItem = function (key: string, value: string) {
@@ -391,6 +395,57 @@ describe('MistakeLab page', () => {
     const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
     expect(stored.session.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]); // exactly the other tab's result
     expect(stored.exercises.find((x: { id: string }) => x.id === 'g1:2').attempts).toBe(1); // no double SR update
+  });
+
+
+  it('REGRESSION: a failed first write followed by a NO-OP retry presents NOTHING (no stale outcome)', async () => {
+    seedProfile();
+    localStorage.setItem('gambit.review.g1', JSON.stringify(reviewReport()));
+    harness();
+    fireEvent.click(screen.getByRole('button', { name: 'Sync from reviewed games' }));
+    await waitFor(() => expect(screen.getByText('Exercises: 1')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Start session (1)' }));
+    await waitFor(() => expect(screen.getByText(/you played/)).toBeTruthy());
+    // the FIRST lab write fails; in the SAME instant, "another tab" completes
+    // the exercise durably (its atomic outcome + cursor advance) — exactly
+    // the interleaving the reviewer described
+    const realSet = Storage.prototype.setItem;
+    let failed = false;
+    Storage.prototype.setItem = function (key: string, value: string) {
+      if (key === 'gambit.mistakeLab.v1' && !failed) {
+        failed = true;
+        const current = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!);
+        realSet.call(
+          this,
+          key,
+          JSON.stringify({
+            ...current,
+            gen: current.gen + 1,
+            session: { ...current.session, index: 1, results: [{ id: 'g1:2', outcome: 'clean' }] },
+            exercises: current.exercises.map((x: { id: string; attempts: number; solved: number }) =>
+              x.id === 'g1:2' ? { ...x, attempts: 1, solved: 1 } : x,
+            ),
+          }),
+        );
+        throw new DOMException('quota exceeded', 'QuotaExceededError');
+      }
+      return realSet.call(this, key, value);
+    };
+    try {
+      fireEvent.click(document.querySelector('[data-square="g1"]') as HTMLElement);
+      fireEvent.click(document.querySelector('[data-square="f3"]') as HTMLElement);
+      // the mutation's retry is a NO-OP (another tab already completed it):
+      // the stale captured outcome must NOT surface as this board's success —
+      // the page refreshes to the durable truth (the summary), never to a
+      // resolved view claimed by THIS board
+      await waitFor(() => expect(screen.getByText('Session complete')).toBeTruthy());
+      expect(screen.queryByText('Resolved')).toBeNull();
+    } finally {
+      Storage.prototype.setItem = realSet;
+    }
+    const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+    expect(stored.exercises.find((x: { id: string }) => x.id === 'g1:2').attempts).toBe(1); // only the other tab's outcome
+    expect(stored.session.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]);
   });
 
   it('a verified UNDERPROMOTION answer is playable (the piece follows the answer)', async () => {
