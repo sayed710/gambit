@@ -84,6 +84,12 @@ export function sectionCounts(sections: BackupEnvelope['sections']): Record<stri
       out.profile = p === undefined ? 0 : 1;
       continue;
     }
+    if (name === 'puzzleChallenges') {
+      // the meaningful inventory is the finished-challenge count
+      const ch = v as { history?: unknown[] } | undefined;
+      out.puzzleChallenges = ch && typeof ch === 'object' && Array.isArray(ch.history) ? ch.history.length : 0;
+      continue;
+    }
     if (name === 'mistakeLab') {
       // the meaningful inventory is the exercise count, not the wrapper keys
       const lab = v as { exercises?: unknown[] } | undefined;

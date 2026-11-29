@@ -208,6 +208,34 @@ function writeJsonChecked(key: string, value: unknown): void {
     resurrect pre-restore data — so the restored payload always carries a
     gen past whatever was on disk (or in the backup) right before. Returns
     the payload actually written (post-restore verification compares this). */
+/** Write a versioned store WITH a generation counter monotonically past
+    the disk state (the Mistake Lab and Puzzle Challenges share this
+    contract: a verbatim lower gen would let a stale tab's next write slip
+    past its concurrency check). Returns the payload actually written. */
+function writeGenBumpedSection(key: string, value: unknown): unknown {
+  if (!isObj(value)) {
+    writeJsonChecked(key, value);
+    return value;
+  }
+  let diskGen = 0;
+  try {
+    const cur = localStorage.getItem(key);
+    if (cur !== null) {
+      const parsed = JSON.parse(cur) as { gen?: unknown } | null;
+      if (parsed && typeof parsed === 'object' && typeof parsed.gen === 'number' && Number.isInteger(parsed.gen) && parsed.gen >= 0) {
+        diskGen = parsed.gen;
+      }
+    }
+  } catch {
+    // unreadable current — the incoming gen still bounds the write
+  }
+  const incomingRaw = (value as Record<string, unknown>).gen;
+  const incomingGen = typeof incomingRaw === 'number' && Number.isInteger(incomingRaw) && incomingRaw >= 0 ? incomingRaw : 0;
+  const written = { ...(value as Record<string, unknown>), gen: Math.max(diskGen, incomingGen) + 1 };
+  writeJsonChecked(key, written);
+  return written;
+}
+
 function writeLabSection(value: unknown): unknown {
   const key = keyFor('mistakeLab')!;
   if (!isObj(value)) {
@@ -325,6 +353,7 @@ function restoreReplaceUnlocked(parsed: ParsedBackup): RestoreResult {
     const applied: string[] = [];
     const removed: string[] = [];
     let labWritten: unknown; // the lab is written with a bumped gen — verification compares THIS
+    let challengesWritten: unknown;
     for (const name of ALL_SECTIONS) {
       const value = (parsed.envelope.sections as Record<string, unknown>)[name];
       if (name === 'reviews') {
@@ -353,12 +382,14 @@ function restoreReplaceUnlocked(parsed: ParsedBackup): RestoreResult {
       }
       if (name === 'mistakeLab') {
         labWritten = writeLabSection(value);
+      } else if (name === 'puzzleChallenges') {
+        challengesWritten = writeGenBumpedSection(key, value);
       } else {
         writeJsonChecked(key, value);
       }
       applied.push(name);
     }
-    verifyAgainst(parsed.envelope, { mistakeLab: labWritten });
+    verifyAgainst(parsed.envelope, { mistakeLab: labWritten, puzzleChallenges: challengesWritten });
     discardRecoverySnapshot(); // verified success — no recovery needed
     return summarize('replace', applied, removed);
   } catch (e) {
@@ -424,6 +455,12 @@ function readSection(name: SectionName): unknown {
   if (key === null) return undefined;
   const raw = localStorage.getItem(key);
   return raw === null ? undefined : JSON.parse(raw);
+}
+
+function challengesAreInitial(t: unknown): boolean {
+  if (!isObj(t)) return true;
+  const empty = (v: unknown) => !v || (typeof v === 'object' && Object.keys(v as object).length === 0);
+  return empty(t.history) && (t.active === undefined || t.active === null);
 }
 
 function trainingIsInitial(t: unknown): boolean {
@@ -516,6 +553,12 @@ function restoreMergeUnlocked(parsed: ParsedBackup): RestoreResult {
     if (isObj(incTraining) && trainingIsInitial(readSection('training'))) {
       writeJsonChecked(SECTION_KEYS.training, incTraining);
       applied.push('training');
+    }
+
+    const incChallenges = incoming.puzzleChallenges;
+    if (isObj(incChallenges) && challengesAreInitial(readSection('puzzleChallenges'))) {
+      writeGenBumpedSection(keyFor('puzzleChallenges')!, incChallenges);
+      applied.push('puzzleChallenges');
     }
 
     const incReviews = incoming.reviews;

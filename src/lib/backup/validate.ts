@@ -468,6 +468,34 @@ const validateLastConfig: SectionValidator = (v) => {
   if (v.persona !== undefined && !isPersonaId(v.persona)) fail('lastConfig', 'unknown persona');
 };
 
+const CHALLENGE_MODES = new Set(['sprint-60', 'sprint-180', 'sprint-300', 'survival']);
+const CHALLENGE_ENDS = new Set(['completed', 'timer', 'game-over', 'abandoned', null]);
+
+const validatePuzzleChallenges: SectionValidator = (v) => {
+  if (!isPlainObject(v)) fail('puzzleChallenges', 'not an object');
+  if (v.version !== 1) fail('puzzleChallenges', `unsupported challenges schema version ${String(v.version)}`);
+  if (v.gen !== undefined && (!isNum(v.gen) || !Number.isInteger(v.gen) || (v.gen as number) < 0)) {
+    fail('puzzleChallenges', 'malformed generation counter');
+  }
+  if (!Array.isArray(v.history)) fail('puzzleChallenges', 'history is not a list');
+  (v.history as unknown[]).forEach((r, i) => {
+    if (!isPlainObject(r)) fail('puzzleChallenges', `record #${i} is not an object`);
+    if (!isId(r.id)) fail('puzzleChallenges', `record #${i}: bad id`);
+    if (!CHALLENGE_MODES.has(String(r.mode))) fail('puzzleChallenges', `record ${String(r.id)}: unknown mode`);
+    if (!isNum(r.startedAt) || (r.startedAt as number) <= 0) fail('puzzleChallenges', `record ${String(r.id)}: bad startedAt`);
+    if (!CHALLENGE_ENDS.has(r.endReason as string | null)) fail('puzzleChallenges', `record ${String(r.id)}: unknown endReason`);
+    if (r.finishedAt !== undefined && r.finishedAt !== null && !isNum(r.finishedAt)) fail('puzzleChallenges', `record ${String(r.id)}: bad finishedAt`);
+    if (!Array.isArray(r.puzzles)) fail('puzzleChallenges', `record ${String(r.id)}: puzzles is not a list`);
+    (r.puzzles as unknown[]).forEach((pz, j) => {
+      if (!isPlainObject(pz) || !isId((pz as Record<string, unknown>).id) || typeof (pz as Record<string, unknown>).correct !== 'boolean') {
+        fail('puzzleChallenges', `record ${String(r.id)}: malformed puzzle outcome #${j}`);
+      }
+    });
+  });
+  if (v.active !== undefined && v.active !== null && !isPlainObject(v.active)) fail('puzzleChallenges', 'active is malformed');
+  if (v.records !== undefined && !isPlainObject(v.records)) fail('puzzleChallenges', 'records is malformed');
+};
+
 const SECTION_VALIDATORS: Partial<Record<string, SectionValidator>> = {
   profile: validateProfile,
   settings: validateSettings,
@@ -477,6 +505,7 @@ const SECTION_VALIDATORS: Partial<Record<string, SectionValidator>> = {
   practice: validatePractice,
   library: validateLibrary,
   mistakeLab: validateMistakeLab,
+  puzzleChallenges: validatePuzzleChallenges,
   reviews: validateReviews,
   activeGame: validateActiveGame,
   lastConfig: validateLastConfig,

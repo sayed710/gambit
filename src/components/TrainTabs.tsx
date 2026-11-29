@@ -10,6 +10,7 @@ export const TRAIN_TABS = [
   { to: '/training', label: 'Today' },
   { to: '/lab', label: 'Mistake Lab' },
   { to: '/puzzles', label: 'Puzzles' },
+  { to: '/challenges', label: 'Challenges' },
   { to: '/repertoire', label: 'Repertoire' },
   { to: '/endgames', label: 'Endgames' },
   { to: '/coordinates', label: 'Coordinates' },
