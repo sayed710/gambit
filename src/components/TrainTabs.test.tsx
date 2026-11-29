@@ -29,6 +29,6 @@ describe('TrainTabs — single shared training navigation', () => {
   });
 
   it('covers the documented training areas (Mistake Lab included)', () => {
-    expect(TRAIN_TABS.map((t) => t.to)).toEqual(['/training', '/lab', '/puzzles', '/repertoire', '/endgames', '/coordinates', '/blindfold']);
+    expect(TRAIN_TABS.map((t) => t.to)).toEqual(['/training', '/lab', '/puzzles', '/challenges', '/repertoire', '/endgames', '/coordinates', '/blindfold']);
   });
 });

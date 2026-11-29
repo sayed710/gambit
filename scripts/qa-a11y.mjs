@@ -72,6 +72,7 @@ check('html has a lang attribute', await page.evaluate(() => Boolean(document.do
 await axeScan('home', '/');
 await axeScan('play', '/play', { settle: 2500 });
 await axeScan('analysis', '/analysis', { settle: 3500 });
+await axeScan('challenges', '/challenges', { settle: 1200 });
 
 /* 3 — keyboard: Tab reaches the primary nav links */
 await page.goto(`${BASE}/#/`, { waitUntil: 'load' });

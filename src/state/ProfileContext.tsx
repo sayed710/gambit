@@ -5,6 +5,7 @@ import { loadJSON } from '../lib/storage';
 import { checkedSetJSON } from '../lib/persist';
 import { clearPersistStatus, pruneUnsavedGames, reportPersistFailure, removeUnsavedGame } from '../lib/persistStatus';
 import { loadLab, mutateLab, purgeGames, webLocksAvailable } from '../lib/mistakeLab';
+import { emptyChallengesAfterReset, mutateChallenges } from '../lib/puzzleChallenges';
 
 interface PuzzleStats {
   rating: number;
@@ -245,8 +246,10 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
 
   const resetAll = useCallback(() => {
     // same coordination: the verified durable write of the empty profile
-    // triggers the lab purge in the persist effect
+    // triggers the lab purge in the persist effect; the challenge history
+    // is reset-scoped too (no game linkage — a direct locked clear)
     setProfile({ ...DEFAULT_PROFILE, joined: Date.now() });
+    void mutateChallenges(() => emptyChallengesAfterReset());
   }, []);
 
   const value = useMemo(() => ({ profile, recordGame, importGameRecord, recordPuzzle, deleteGame, togglePin, resetAll }), [profile, recordGame, importGameRecord, recordPuzzle, deleteGame, togglePin, resetAll]);

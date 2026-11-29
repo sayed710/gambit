@@ -8,6 +8,7 @@ import Play from './pages/Play';
 import Online from './pages/Online';
 
 const Puzzles = lazy(() => import('./pages/Puzzles'));
+const PuzzleChallenges = lazy(() => import('./pages/PuzzleChallenges'));
 const Editor = lazy(() => import('./pages/Editor'));
 const Studies = lazy(() => import('./pages/Studies').then((m) => ({ default: m.Studies })));
 const StudyDetail = lazy(() => import('./pages/Studies').then((m) => ({ default: m.StudyDetail })));
@@ -157,6 +158,14 @@ export default function App() {
           element={
             <Suspense fallback={<PageLoading label="Loading puzzles…" />}>
               <Puzzles />
+            </Suspense>
+          }
+        />
+        <Route
+          path="/challenges"
+          element={
+            <Suspense fallback={<PageLoading label="Loading challenges…" />}>
+              <PuzzleChallenges />
             </Suspense>
           }
         />
