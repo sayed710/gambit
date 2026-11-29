@@ -4,7 +4,7 @@ import { CLASSIFICATION_META, isReportCacheUsable, verifyReportAgainstGame, type
 import type { GameRecord } from './types';
 import type { SrRecord } from './trainingStore';
 import {
-  abandonSession,
+  abandonSession, withLabLock,
   applyOutcome,
   completeCurrent,
   currentExercise,
@@ -1552,3 +1552,42 @@ describe('REAL cross-tab coordination (Web Locks mutex + guards)', () => {
     expect(loadLab().exercises).toHaveLength(0);
   });
 });
+
+describe('lock coordination honesty (callback errors vs lock refusals)', () => {
+  afterEach(() => {
+    delete (navigator as unknown as { locks?: unknown }).locks;
+  });
+
+  it('a CALLBACK error propagates and the callback runs EXACTLY ONCE (never re-run unlocked)', async () => {
+    let runs = 0;
+    const boom = new Error('restore failed inside the lock');
+    (navigator as unknown as { locks: unknown }).locks = {
+      request: (_name: string, _cb: () => Promise<unknown>) =>
+        new Promise((_resolve, reject) => {
+          runs += 1;
+          reject(boom); // the callback's failure surfaces as the request's rejection
+        }),
+    };
+    await expect(withLabLock(() => Promise.reject(boom))).rejects.toBe(boom);
+    expect(runs).toBe(1); // exactly one run — a failed restore is never retried unlocked
+  });
+
+  it('a lock-REQUEST refusal (before the callback) falls back to the unlocked generation-checked path', async () => {
+    let requests = 0;
+    let runs = 0;
+    (navigator as unknown as { locks: unknown }).locks = {
+      request: (_name: string, _cb: () => Promise<unknown>) => {
+        requests += 1;
+        return Promise.reject(new DOMException('lock manager refused', 'NotAllowedError'));
+      },
+    };
+    const result = await withLabLock(() => {
+      runs += 1;
+      return 'value';
+    });
+    expect(requests).toBe(1);
+    expect(runs).toBe(1); // the fallback ran once, explicitly
+    expect(result).toBe('value');
+  });
+});
+

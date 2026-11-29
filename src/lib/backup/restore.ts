@@ -148,13 +148,47 @@ export async function rollbackTo(snap: StorageMap): Promise<void> {
   await rollbackToDetailed(snap);
 }
 
+export interface RecoveryOutcome {
+  ok: boolean;
+  failedKeys: string[];
+  /** the post-rollback read-back proof passed */
+  verified: boolean;
+  /** the durable marker was discarded (only after verified success) */
+  discarded: boolean;
+  /** the marker was already spent/removed — e.g. the user chose
+      "Keep current data" while this recovery waited for the lock */
+  superseded: boolean;
+}
+
+/** THE one coordinated recovery operation: rollback, read-back
+    verification and snapshot disposal happen as a unit INSIDE the lab
+    lock. The marker is re-checked first — if the user chose "Keep current
+    data" while this recovery was queued, the choice WINS and nothing is
+    restored. An incomplete rollback keeps the snapshot for a retry. */
+export async function recoverFromSnapshot(rec: RecoverySnapshot): Promise<RecoveryOutcome> {
+  return withLabLock(async () => {
+    const live = loadRecoverySnapshot();
+    if (!live || live.savedAt !== rec.savedAt) {
+      return { ok: false, failedKeys: [], verified: false, discarded: false, superseded: true };
+    }
+    const report = rollbackToDetailedUnlocked(rec.data);
+    const verification = verifySnapshotRestored(rec.data);
+    const ok = report.ok && verification.ok;
+    if (ok) discardRecoverySnapshot(); // verified success — the marker is spent
+    return {
+      ok,
+      failedKeys: [...new Set([...report.failedKeys, ...verification.failedKeys])],
+      verified: verification.ok,
+      discarded: ok,
+      superseded: false,
+    };
+  });
+}
+
 export async function applyRecoverySnapshot(rec: RecoverySnapshot): Promise<RollbackReport> {
   return rollbackToDetailed(rec.data);
 }
 
-export async function rollbackToSync(snap: StorageMap): Promise<void> {
-  await rollbackToDetailed(snap);
-}
 
 export function isAllowlistedKey(key: string): boolean {
   return (

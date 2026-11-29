@@ -4,6 +4,7 @@ import { BackupError, parseBackupText, previewBackup } from './validate';
 import { restoreMerge, restoreReplace, snapshotAll, rollbackTo, rollbackToDetailed, verifySnapshotRestored, persistRecoverySnapshot, loadRecoverySnapshot, discardRecoverySnapshot, applyRecoverySnapshot, RESTORE_RECOVERY_KEY } from './restore';
 import { ALL_SECTIONS, BACKUP_FORMAT_VERSION, checksumOf, utf8Bytes } from './format';
 import { loadLab, mutateLab } from '../mistakeLab';
+import { recoverFromSnapshot, type RecoverySnapshot } from './restore';
 
 /* ============================================================
    Backup & Restore — the full durability contract.
@@ -1186,4 +1187,59 @@ describe('mistake lab backup integration', () => {
     (s3.sections.mistakeLab.session as { flags: Record<string, unknown> }).flags = { 'g2:4': { assisted: 'yes' } };
     expect(() => parseBackupText(reseal(s3))).toThrowError(/flags for g2:4 are malformed/);
 });
+});
+
+describe('coordinated recovery (rollback + verify + dispose as one locked unit)', () => {
+  it('a SUPERSEDED marker wins: \"Keep current data\" chosen during the queued recovery is honored', async () => {
+    localStorage.setItem('gambit.profile', 'pre-restore-data');
+    const snap = snapshotAll();
+    persistRecoverySnapshot(snap, 'replace');
+    // the user discards the marker while the recovery would be queued
+    discardRecoverySnapshot();
+    localStorage.setItem('gambit.profile', 'changed-after-the-choice');
+    const rec: RecoverySnapshot = { savedAt: 1, mode: 'replace', data: snap };
+    const outcome = await recoverFromSnapshot(rec);
+    expect(outcome.superseded).toBe(true);
+    expect(outcome.discarded).toBe(false);
+    expect(localStorage.getItem('gambit.profile')).toBe('changed-after-the-choice'); // the choice won — nothing restored
+  });
+
+  it('a VERIFIED recovery restores, proves, and spends the marker in one unit', () => {
+    localStorage.setItem('gambit.profile', 'pre-restore-data');
+    const snap = snapshotAll();
+    const rec: RecoverySnapshot = { savedAt: 42, mode: 'replace', data: snap };
+    persistRecoverySnapshot(snap, 'replace', rec.savedAt);
+    localStorage.setItem('gambit.profile', 'mid-restore-garbage');
+    return recoverFromSnapshot(rec).then((outcome) => {
+      expect(outcome.ok).toBe(true);
+      expect(outcome.verified).toBe(true);
+      expect(outcome.discarded).toBe(true);
+      expect(localStorage.getItem('gambit.profile')).toBe('pre-restore-data'); // restored
+      expect(loadRecoverySnapshot()).toBeNull(); // the marker was spent INSIDE the unit
+    });
+  });
+
+  it('an INCOMPLETE rollback keeps the marker (the user can retry)', () => {
+    localStorage.setItem('gambit.profile', 'keep-before');
+    const snap = snapshotAll();
+    const rec: RecoverySnapshot = { savedAt: 7, mode: 'replace', data: snap };
+    persistRecoverySnapshot(snap, 'replace', rec.savedAt);
+    localStorage.setItem('gambit.profile', 'mid-restore-garbage');
+    // fault ONE write so the rollback cannot reinstate the profile value
+    const realSet = Storage.prototype.setItem;
+    let profileWrites = 0;
+    Storage.prototype.setItem = function (key: string, value: string) {
+      if (key === 'gambit.profile') {
+        profileWrites += 1;
+        if (profileWrites === 1) throw new DOMException('quota', 'QuotaExceededError');
+      }
+      return realSet.call(this, key, value);
+    };
+    return recoverFromSnapshot(rec).then((outcome) => {
+      Storage.prototype.setItem = realSet;
+      expect(outcome.ok).toBe(false);
+      expect(outcome.discarded).toBe(false); // KEPT for a retry
+      expect(loadRecoverySnapshot()).not.toBeNull();
+    });
+  });
 });

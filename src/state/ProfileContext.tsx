@@ -4,7 +4,7 @@ import type { GameRecord } from '../lib/types';
 import { loadJSON } from '../lib/storage';
 import { checkedSetJSON } from '../lib/persist';
 import { clearPersistStatus, pruneUnsavedGames, reportPersistFailure, removeUnsavedGame } from '../lib/persistStatus';
-import { emptyLabAfterReset, mutateLab, purgeGame } from '../lib/mistakeLab';
+import { mutateLab, purgeGames } from '../lib/mistakeLab';
 
 interface PuzzleStats {
   rating: number;
@@ -48,6 +48,10 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<ProfileData>(() => ({ ...DEFAULT_PROFILE, ...loadJSON('profile', {}) }));
   const profileRef = useRef(profile);
   profileRef.current = profile;
+  // the game ids of the last VERIFIED durable profile write (null until the
+  // first one) — deletions/resets are derived against it, never against
+  // unverified state
+  const prevDurableGameIds = useRef<Set<string> | null>(null);
 
   useEffect(() => {
     // CRITICAL write: verified (write + read-back). A browser rejection is
@@ -60,6 +64,20 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
     if (res.ok) {
       // entries whose game is demonstrably durable now are no longer unsaved
       pruneUnsavedGames(profile.games.map((g) => g.id));
+      // COORDINATED lab cleanup: only AFTER the profile change is durably
+      // verified do the removed games' lab exercises leave. A concurrent
+      // tab's sync can therefore never observe the OLD durable game list
+      // after the purge and re-harvest what was deleted (its own durable
+      // gate + durable-authoritative orphan purge cover the same window).
+      const durableIds = new Set(profile.games.map((g) => g.id));
+      const prev = prevDurableGameIds.current;
+      prevDurableGameIds.current = durableIds;
+      if (prev) {
+        const removed = [...prev].filter((id) => !durableIds.has(id));
+        if (removed.length > 0) {
+          void mutateLab((lab) => purgeGames(lab, removed));
+        }
+      }
     } else {
       reportPersistFailure(res.kind, 'gambit.profile', 'profile', res.detail);
     }
@@ -195,11 +213,11 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const deleteGame = useCallback((id: string) => {
+    // the lab purge is COORDINATED with the durable profile write: the
+    // persist effect purges the removed games only after the verified
+    // write lands, so a concurrent tab's sync can never see the old
+    // durable list after the purge and re-harvest them
     setProfile((p) => ({ ...p, games: p.games.filter((g) => g.id !== id) }));
-    // derived data reconciles too: a deleted game's lab exercises (and any
-    // session references) leave the Mistake Lab immediately — through the
-    // cross-tab-safe mutation path, so a stale tab cannot resurrect them
-    void mutateLab((lab) => purgeGame(lab, id));
   }, []);
 
   const togglePin = useCallback((id: string) => {
@@ -210,10 +228,9 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const resetAll = useCallback(() => {
+    // same coordination: the verified durable write of the empty profile
+    // triggers the lab purge in the persist effect
     setProfile({ ...DEFAULT_PROFILE, joined: Date.now() });
-    // a profile reset clears its derived lab — through the cross-tab-safe
-    // mutation path, so a stale tab's later write cannot undo the reset
-    void mutateLab(() => emptyLabAfterReset());
   }, []);
 
   const value = useMemo(() => ({ profile, recordGame, importGameRecord, recordPuzzle, deleteGame, togglePin, resetAll }), [profile, recordGame, importGameRecord, recordPuzzle, deleteGame, togglePin, resetAll]);

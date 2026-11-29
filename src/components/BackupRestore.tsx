@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { buildBackup } from '../lib/backup/exportBackup';
 import { BackupError, parseBackupText, parseEmergencyGame, previewBackup, type ParsedBackup } from '../lib/backup/validate';
-import { applyRecoverySnapshot, discardRecoverySnapshot, loadRecoverySnapshot, restoreMerge, restoreReplace, verifySnapshotRestored, RecoveryPendingError, type RecoverySnapshot } from '../lib/backup/restore';
+import { discardRecoverySnapshot, loadRecoverySnapshot, recoverFromSnapshot, restoreMerge, restoreReplace, RecoveryPendingError, type RecoverySnapshot } from '../lib/backup/restore';
 import { loadJSON } from '../lib/storage';
 import type { BackupPreview } from '../lib/backup/validate';
 import { useToast } from './Toast';
@@ -51,6 +51,9 @@ export default function BackupRestore() {
   const [phase, setPhase] = useState<Phase>('idle');
   const [result, setResult] = useState<string | null>(null);
   const [interruptedRestore, setInterruptedRestore] = useState<RecoverySnapshot | null>(() => loadRecoverySnapshot());
+  // serializes the recovery against 'Keep current data' — neither action
+  // can run while the other is awaiting the lab lock
+  const [recovering, setRecovering] = useState(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
   const [emergency, setEmergency] = useState<{ game: unknown; reason: string; exportedAt: string } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -163,36 +166,42 @@ export default function BackupRestore() {
           <div className="row mt-1" style={{ gap: '0.4rem' }}>
             <button
               className="btn btn-primary btn-sm"
+              disabled={recovering}
               onClick={() => {
                 setRecoveryError(null);
+                setRecovering(true);
                 void (async () => {
                 try {
-                  const report = await applyRecoverySnapshot(interruptedRestore);
-                  if (!report.ok) {
+                  // ONE coordinated operation: rollback + read-back proof +
+                  // snapshot disposal, all inside the lab lock; a "Keep
+                  // current data" chosen while this was queued WINS
+                  const outcome = await recoverFromSnapshot(interruptedRestore);
+                  if (outcome.superseded) {
+                    setRecoveryError('The recovery snapshot was discarded while the recovery was starting — keeping current data.');
+                    setInterruptedRestore(null);
+                    return;
+                  }
+                  if (!outcome.ok) {
                     // snapshot KEPT — the user can retry after freeing space
-                    setRecoveryError(`Recovery could not fully restore: ${report.failedKeys.join(', ')}. The recovery snapshot has been kept — resolve the failing keys (e.g. free storage) and try again.`);
+                    setRecoveryError(`Recovery could not fully restore: ${outcome.failedKeys.join(', ')}. The recovery snapshot has been kept — resolve the failing keys (e.g. free storage) and try again.`);
                     return;
                   }
-                  // independent read-back proof before discarding the snapshot
-                  const verification = verifySnapshotRestored(interruptedRestore.data);
-                  if (!verification.ok) {
-                    setRecoveryError(`Recovery verification failed: ${verification.failedKeys.join(', ')}. The recovery snapshot has been kept.`);
-                    return;
-                  }
-                  discardRecoverySnapshot(); // only now is the snapshot spent
                   setInterruptedRestore(null);
                   toast('Pre-restore data recovered and verified — reloading.');
                   setTimeout(() => window.location.reload(), 800);
                 } catch (e) {
                   setRecoveryError(`Recovery failed with a storage error: ${(e as Error).message}. The recovery snapshot has been kept.`);
+                } finally {
+                  setRecovering(false);
                 }
                 })();
               }}
             >
-              Recover pre-restore data
+              {recovering ? 'Recovering…' : 'Recover pre-restore data'}
             </button>
             <button
               className="btn btn-ghost btn-sm"
+              disabled={recovering}
               onClick={() => {
                 discardRecoverySnapshot();
                 setInterruptedRestore(null);

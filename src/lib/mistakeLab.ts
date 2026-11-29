@@ -228,21 +228,29 @@ export function webLocksAvailable(): boolean {
 
 /** Run `fn` while holding the lab's cross-tab mutex. Never rejects because
     of the lock mechanism itself: if the Lock Manager is missing, or the
-    request fails, the fallback runs `fn` under the generation check with a
-    one-time warning (never a silent pretend-atomic path). */
+    request fails BEFORE the callback started, the fallback runs `fn` under
+    the generation check with a one-time warning. An error thrown by `fn`
+    ITSELF propagates untouched — the callback must never be re-run
+    unlocked (a failed restore running twice is worse than failing once). */
 export function withLabLock<T>(fn: () => T | Promise<T>): Promise<T> {
   const locks = (typeof navigator !== 'undefined' ? (navigator as Navigator & { locks?: LockManagerLike }).locks : undefined) as
     | LockManagerLike
     | undefined;
   if (locks && typeof locks.request === 'function') {
-    return locks.request(LAB_LOCK_NAME, fn).catch((lockError: unknown) => {
-      // the Lock Manager itself refused (rare) — fall back explicitly
-      if (!warnedNoLocks) {
-        warnedNoLocks = true;
-        console.warn('Web Locks request failed — lab writes fall back to generation checks.', lockError);
-      }
-      return Promise.resolve(fn());
-    });
+    let started = false;
+    return locks
+      .request(LAB_LOCK_NAME, () => {
+        started = true;
+        return fn();
+      })
+      .catch((lockError: unknown) => {
+        if (started) throw lockError; // the CALLBACK failed — propagate, never re-run
+        if (!warnedNoLocks) {
+          warnedNoLocks = true;
+          console.warn('Web Locks request failed — lab writes fall back to generation checks.', lockError);
+        }
+        return Promise.resolve(fn()); // the lock REQUEST failed before the callback ran
+      });
   }
   if (!warnedNoLocks && typeof console !== 'undefined') {
     warnedNoLocks = true;
@@ -717,6 +725,16 @@ export function sendGameToLab(state: MistakeLabState, record: GameRecord, report
     return { state, added: 0, removed: 0, updated: 0, changed: 0, rejected: true, reason: 'game-deleted' };
   }
   return reconcileGame(state, record, report, now);
+}
+
+/** Remove SEVERAL games' exercises (coordinated profile deletion/reset) —
+    also drops their session references. Pure; the caller persists through
+    mutateLab. */
+export function purgeGames(state: MistakeLabState, gameIds: string[]): MistakeLabState {
+  const ids = new Set(gameIds);
+  const exercises = state.exercises.filter((x) => !ids.has(x.gameId));
+  if (exercises.length === state.exercises.length) return state;
+  return { ...state, exercises, session: sanitizeSession(state.session, exercises) };
 }
 
 /** Clear the whole lab (profile reset). */
