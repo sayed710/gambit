@@ -1,5 +1,5 @@
 import { checkedSetJSON } from './persist';
-import { reportPersistFailure, clearPersistStatus } from './persistStatus';
+import { clearPersistStatus, hasPersistFailure, reportPersistFailure } from './persistStatus';
 import { loadJSON } from './storage';
 import { Chess } from 'chess.js';
 import { CRITICAL_CLASSES, verifyReportAgainstGame, type GameReport, type MoveClass } from './review';
@@ -479,12 +479,14 @@ export function reconcileGame(state: MistakeLabState, record: GameRecord, report
   };
 }
 
-/** The game ids that DURABLY exist right now — or null when there is no
-    durable profile information at all (a fresh install / a harness without
-    a profile), in which case nothing can be claimed deleted. A profile
-    reset WRITES the default profile (games: []), so a stale tab's in-memory
-    games are correctly absent from this set. */
+/** The game ids that DURABLY exist right now — or null when the durable
+    profile is NOT authoritative: absent entirely (fresh install / a harness
+    without one), or THIS TAB has a pending profile persist failure (its
+    durable copy may predate a just-recorded game — absence then proves
+    nothing about deletion). A profile reset WRITES the default profile
+    (games: []), so a stale tab's in-memory games are correctly absent. */
 function durableGameIds(): Set<string> | null {
+  if (hasPersistFailure('gambit.profile')) return null; // this tab's write failed — the durable copy may be stale-old
   const p = loadJSON<{ games?: { id?: unknown }[] }>('profile', {} as { games?: { id?: unknown }[] });
   if (!p || typeof p !== 'object' || !Array.isArray(p.games)) return null;
   return new Set(p.games.map((g) => (g && typeof g === 'object' && typeof g.id === 'string' ? g.id : '')).filter(Boolean));
@@ -531,7 +533,10 @@ export function harvestAll(profile: { games: GameRecord[] }, state: MistakeLabSt
   }
   // reconcile: exercises whose source game no longer exists (deleted game,
   // profile reset) leave the lab — with their session references
-  const liveIds = new Set(profile.games.map((g) => g.id));
+  // the DURABLE game list is authoritative when available: a game another
+  // tab deleted must not keep its drills alive in this stale tab's sync
+  // (no durable info — fresh install/persist failure — falls back to the supplied list)
+  const liveIds = durable ?? new Set(profile.games.map((g) => g.id));
   const exercises = acc.exercises.filter((x) => liveIds.has(x.gameId));
   const session = sanitizeSession(acc.session, exercises);
   return {

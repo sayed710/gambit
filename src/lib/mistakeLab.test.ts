@@ -33,6 +33,7 @@ import {
   type MistakeLabState,
 } from './mistakeLab';
 import { resetOnboardingForTests } from './onboarding';
+import { clearPersistStatus, reportPersistFailure, resetPersistStatusForTests } from './persistStatus';
 
 const NOW = 1_800_000_000_000;
 const DAY = 86_400_000;
@@ -94,6 +95,7 @@ function gameWithMistake(): { rec: GameRecord; report: GameReport } {
 
 beforeEach(() => {
   resetOnboardingForTests();
+  resetPersistStatusForTests();
   localStorage.clear();
 });
 
@@ -1308,6 +1310,42 @@ describe('durable-profile gate (stale tabs never resurrect deleted games)', () =
     const res = sendGameToLab(emptyLabState(), rec, report, NOW);
     expect(res.rejected).toBe(false);
     expect(res.added).toBe(1);
+  });
+
+
+  it('a game UNSAVED in this tab (failed profile write) still reaches the lab — absence is not deletion', () => {
+    const { rec, report } = gameWithMistake();
+    // the durable profile exists but predates the game, and THIS TAB's write
+    // of it FAILED (persist failure marker) — the durable copy is stale-old,
+    // so its absence is NOT evidence another tab deleted the game
+    seedDurableProfile([]);
+    reportPersistFailure('mismatch', 'gambit.profile', 'profile', 'read-back failed');
+    const res = sendGameToLab(emptyLabState(), rec, report, NOW);
+    expect(res.rejected).toBe(false); // permitted through send...
+    expect(res.added).toBe(1);
+    localStorage.setItem('gambit.review.g1', JSON.stringify(report)); // harvestAll reads the cache from storage
+    const sync = harvestAll({ games: [rec] }, emptyLabState(), NOW); // ...and through sync
+    expect(sync.added).toBe(1);
+    // once the write recovers, the gate is authoritative again
+    clearPersistStatus('gambit.profile');
+    const blocked = sendGameToLab(emptyLabState(), rec, report, NOW);
+    expect(blocked.rejected).toBe(true);
+    expect(blocked.reason).toBe('game-deleted');
+  });
+
+  it('sync PURGES drills of games deleted in another tab (durable-authoritative orphans)', () => {
+    const { rec, report } = gameWithMistake();
+    // the lab already holds g1's exercise (recorded before the deletion)
+    const seeded = reconcileGame(emptyLabState(), rec, report, NOW).state;
+    expect(seeded.exercises).toHaveLength(1);
+    // another tab DELETED g1: durable profile no longer lists it; the review
+    // cache may even still exist — this stale tab's memory still shows g1
+    seedDurableProfile([]);
+    localStorage.setItem('gambit.review.g1', JSON.stringify(report));
+    const res = harvestAll({ games: [rec] }, seeded, NOW + DAY);
+    expect(res.added).toBe(0); // never re-harvested
+    expect(res.state.exercises).toHaveLength(0); // the deleted game's drills LEAVE
+    expect(res.state.session).toBeNull();
   });
 
   it('a no-op reconcile returns the ORIGINAL state — a repeat send reports nothing new', () => {

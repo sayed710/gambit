@@ -87,6 +87,13 @@ export function hasFailures(): boolean {
   return snapshot().length > 0;
 }
 
+/** Is there a PENDING persist failure for one key? Writers use this to
+    know their durable copy may be stale-old (e.g. the durable profile
+    cannot be treated as authoritative while its own write is failing). */
+export function hasPersistFailure(key: string): boolean {
+  return current()[key] !== undefined;
+}
+
 /** React binding — re-renders on any status change. */
 export function usePersistFailures(): PersistStatusEntry[] {
   return useSyncExternalStore(
