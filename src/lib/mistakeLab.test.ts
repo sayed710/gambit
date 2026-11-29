@@ -426,7 +426,7 @@ describe('sessions (resumable)', () => {
     const state = stateWith(['real-a', 'real-b']);
     const corrupted = {
       ...state,
-      session: { queue: ['ghost', 'real-a', 'real-b'], index: 0, startedAt: NOW, results: [], flags: { ghost: { assisted: true, firstTry: false } } },
+      session: { id: 's1', queue: ['ghost', 'real-a', 'real-b'], index: 0, startedAt: NOW, results: [], flags: { ghost: { assisted: true, firstTry: false } } },
     };
     localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(corrupted));
     const loaded = loadLab();
@@ -438,7 +438,7 @@ describe('sessions (resumable)', () => {
     const state = stateWith(['real-a']);
     const corrupted = {
       ...state,
-      session: { queue: ['ghost-1', 'ghost-2'], index: 1, startedAt: NOW, results: [], flags: {} },
+      session: { id: 's1', queue: ['ghost-1', 'ghost-2'], index: 1, startedAt: NOW, results: [], flags: {} },
     };
     localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(corrupted));
     expect(loadLab().session).toBeNull(); // back to a clean, startable state
@@ -556,7 +556,7 @@ describe('sessions (resumable)', () => {
     const state = stateWith(['a', 'b', 'c']);
     const corrupted = {
       ...state,
-      session: { queue: ['a', 'b', 'c'], index: 0.5, startedAt: NOW, results: [], flags: {} },
+      session: { id: 's1', queue: ['a', 'b', 'c'], index: 0.5, startedAt: NOW, results: [], flags: {} },
     };
     localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(corrupted));
     const loaded = loadLab();
@@ -568,13 +568,13 @@ describe('sessions (resumable)', () => {
   });
 
   it('ADVERSARIAL: negative and out-of-range cursors are recovered safely', async () => {
-    const negative = { ...stateWith(['a', 'b']), session: { queue: ['a', 'b'], index: -2, startedAt: NOW, results: [{ id: 'a', outcome: 'clean' as const }], flags: {} } };
+    const negative = { ...stateWith(['a', 'b']), session: { id: 's1', queue: ['a', 'b'], index: -2, startedAt: NOW, results: [{ id: 'a', outcome: 'clean' as const }], flags: {} } };
     localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(negative));
     const loadedNegative = loadLab();
     expect(loadedNegative.session?.index).toBe(0);
     expect(loadedNegative.session?.results).toEqual([]); // an untrustworthy cursor voids progress claims
 
-    const outOfRange = { ...stateWith(['a', 'b']), session: { queue: ['a', 'b'], index: 99, startedAt: NOW, results: [], flags: {} } };
+    const outOfRange = { ...stateWith(['a', 'b']), session: { id: 's1', queue: ['a', 'b'], index: 99, startedAt: NOW, results: [], flags: {} } };
     localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(outOfRange));
     // 99 is an integer beyond the queue: the COMPLETED interpretation is the
     // only sane one — index clamps to the queue length
@@ -583,7 +583,7 @@ describe('sessions (resumable)', () => {
 
   it('ADVERSARIAL: a NaN-equivalent persisted cursor (null after JSON) is recovered', async () => {
     const state = stateWith(['a', 'b']);
-    const corrupted = { ...state, session: { queue: ['a', 'b'], index: null, startedAt: NOW, results: [], flags: {} } };
+    const corrupted = { ...state, session: { id: 's1', queue: ['a', 'b'], index: null, startedAt: NOW, results: [], flags: {} } };
     localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(corrupted)); // NaN serializes to null
     const loaded = loadLab();
     expect(loaded.session?.index).toBe(0);
@@ -623,8 +623,8 @@ describe('sessions (resumable)', () => {
     const state = stateWith(['a', 'a', 'b']);
     const corrupted = {
       ...state,
-      session: {
-        queue: ['a', 'a', 'b'],
+      session: { id: 's1',
+          queue: ['a', 'a', 'b'],
         index: 1,
         startedAt: NOW,
         results: [{ id: 'a', outcome: 'clean' as const }],
@@ -648,8 +648,8 @@ describe('sessions (resumable)', () => {
     const state = stateWith(['a', 'b', 'a', 'c']);
     const corrupted = {
       ...state,
-      session: {
-        queue: ['a', 'b', 'a', 'c'],
+      session: { id: 's1',
+          queue: ['a', 'b', 'a', 'c'],
         index: 2,
         startedAt: NOW,
         results: [
@@ -676,8 +676,8 @@ describe('sessions (resumable)', () => {
     const state = stateWith(['a', 'c']); // exercises a and c exist only
     const corrupted = {
       ...state,
-      session: {
-        queue: ['a', 'b', 'c'],
+      session: { id: 's1',
+          queue: ['a', 'b', 'c'],
         index: 1,
         startedAt: NOW,
         results: [{ id: 'a', outcome: 'assisted' as const }],
@@ -699,8 +699,8 @@ describe('sessions (resumable)', () => {
     const state = stateWith(['a', 'b', 'c']);
     const corrupted = {
       ...state,
-      session: {
-        queue: ['a', 'a', null, 'b', 'a', 'c'],
+      session: { id: 's1',
+          queue: ['a', 'a', null, 'b', 'a', 'c'],
         index: 3,
         startedAt: NOW,
         results: [
@@ -725,7 +725,7 @@ describe('sessions (resumable)', () => {
     const state = stateWith(['a', 'b']);
     const corrupted = {
       ...state,
-      session: { queue: ['a', null, 'b'], index: 1, startedAt: NOW, results: [], flags: {} },
+      session: { id: 's1', queue: ['a', null, 'b'], index: 1, startedAt: NOW, results: [], flags: {} },
     };
     localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(corrupted));
     const loaded = loadLab();
@@ -1006,8 +1006,8 @@ describe('reconciliation — the ONE shared contract (Sync + Review send)', () =
     const seeded = reconcileGame(state, rec, base, NOW).state;
     const withSession: MistakeLabState = {
       ...seeded,
-      session: {
-        queue: ['g1:2', 'g1:4'],
+      session: { id: 's1',
+          queue: ['g1:2', 'g1:4'],
         index: 1,
         startedAt: NOW,
         results: [{ id: 'g1:2', outcome: 'clean' }],
@@ -1049,7 +1049,7 @@ describe('reconciliation — the ONE shared contract (Sync + Review send)', () =
     const seeded = reconcileGame(state, rec, base, NOW).state;
     const withSession: MistakeLabState = {
       ...seeded,
-      session: { queue: ['g1:2', 'g1:4'], index: 1, startedAt: NOW, results: [{ id: 'g1:2', outcome: 'clean' }], flags: {} },
+      session: { id: 's1', queue: ['g1:2', 'g1:4'], index: 1, startedAt: NOW, results: [{ id: 'g1:2', outcome: 'clean' }], flags: {} },
     };
     const res = reconcileGame(withSession, rec, base, NOW + DAY);
     // an IDENTICAL report changes NOTHING — the original state object is
@@ -1075,7 +1075,7 @@ describe('reconciliation — the ONE shared contract (Sync + Review send)', () =
     const seeded = reconcileGame(state, rec, base, NOW).state;
     const withSession: MistakeLabState = {
       ...seeded,
-      session: { queue: ['g1:2', 'g1:4'], index: 1, startedAt: NOW, results: [{ id: 'g1:2', outcome: 'clean' }], flags: {} },
+      session: { id: 's1', queue: ['g1:2', 'g1:4'], index: 1, startedAt: NOW, results: [{ id: 'g1:2', outcome: 'clean' }], flags: {} },
     };
     // the re-reviewed report no longer flags ply 2 as critical (ply 4 stays)
     const res = reconcileGame(withSession, rec, reportFor(GAME_MOVES, { 4: { classification: 'mistake' as MoveClass, cpl: 150, bestSan: 'Nf3' } }), NOW + DAY);
@@ -1185,7 +1185,7 @@ describe('cross-tab write safety (generation check)', () => {
     await saveLab({
       ...emptyLabState(),
       exercises: [a, b],
-      session: { queue: ['g1:2', 'g1:9'], index: 0, startedAt: NOW, results: [], flags: {} },
+      session: { id: 's1', queue: ['g1:2', 'g1:9'], index: 0, startedAt: NOW, results: [], flags: {} },
     });
     // "tab A" marks b assisted; "tab B" (which read BEFORE that) then bumps
     // a's attempts through mutateLab — the op rebases: BOTH effects persist
@@ -1374,7 +1374,7 @@ function sessionLab(): { ex: LabExercise; state: MistakeLabState } {
     const state: MistakeLabState = {
       ...emptyLabState(),
       exercises: [ex],
-      session: { queue: ['g1:2'], index: 0, startedAt: NOW, results: [], flags: {} },
+      session: { id: 's1', queue: ['g1:2'], index: 0, startedAt: NOW, results: [], flags: {} },
     };
     return { ex, state };
   }
@@ -1439,26 +1439,33 @@ describe('session-identity guards on Start / End / Finish', () => {
     expect(started.session?.queue).toEqual(['g1:2']);
   });
 
-  it('a stale END cannot abandon a NEWER session (same or different exercises)', () => {
-    const { state } = sessionLab();
-    const newer: MistakeLabState = { ...state, session: { ...state.session!, startedAt: NOW + 5000 } };
-    const res = abandonSession(newer, NOW + 1, { startedAt: NOW }); // the old board's identity
+  it('a stale END cannot abandon a NEWER session — even with the SAME startedAt (unique ids)', () => {
+    const { state } = sessionLab(); // session id 's1', startedAt NOW
+    // the replacement session started in the SAME MILLISECOND — only the
+    // UNIQUE id distinguishes it, which is exactly why ids (not timestamps)
+    // are the guard key
+    const newer: MistakeLabState = { ...state, session: { ...state.session!, id: 's2', startedAt: NOW } };
+    const res = abandonSession(newer, NOW + 1, { sessionId: 's1' }); // the old board's identity
     expect(res).toBe(newer); // UNCHANGED — the newer session was not abandoned
-    expect(newer.session?.startedAt).toBe(NOW + 5000);
+    expect(newer.session?.id).toBe('s2');
   });
 
-  it('a stale FINISH cannot clear a NEWER session', () => {
+  it('a stale FINISH cannot clear a NEWER session — even with the SAME startedAt', () => {
     const { state } = sessionLab();
-    const newer: MistakeLabState = { ...state, session: { ...state.session!, startedAt: NOW + 5000, results: [{ id: 'g1:2', outcome: 'clean' }] } };
-    const res = clearSession(newer, { startedAt: NOW }); // the old summary's identity
+    const newer: MistakeLabState = {
+      ...state,
+      session: { ...state.session!, id: 's2', startedAt: NOW, results: [{ id: 'g1:2', outcome: 'clean' }] },
+    };
+    const res = clearSession(newer, { sessionId: 's1' }); // the old summary's identity
     expect(res).toBe(newer); // the newer session SURVIVES
     expect(res.session?.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]);
   });
 
   it('a matching-identity Finish still clears, and a Start still works when no session exists', () => {
     const { state } = sessionLab();
-    expect(clearSession(state, { startedAt: NOW }).session).toBeNull(); // the owner's own Finish
+    expect(clearSession(state, { sessionId: 's1' }).session).toBeNull(); // the owner's own Finish
     const fresh = startSession({ ...state, session: null }, NOW + 1);
+    expect(fresh.session?.id).not.toBe('s1'); // a UNIQUE new identity
     expect(fresh.session?.startedAt).toBe(NOW + 1); // a genuine start works
   });
 });
@@ -1471,7 +1478,7 @@ describe('REAL cross-tab coordination (Web Locks mutex + guards)', () => {
     await saveLab({
       ...emptyLabState(),
       exercises: [ex, b],
-      session: { queue: ['g1:2', 'g1:9'], index: 0, startedAt: NOW, results: [], flags: {} },
+      session: { id: 's1', queue: ['g1:2', 'g1:9'], index: 0, startedAt: NOW, results: [], flags: {} },
     });
     // BOTH launched before either resolves — the lock serializes: the second
     // mutation's fresh read sees the FIRST one's write (under a racy
@@ -1507,10 +1514,10 @@ describe('REAL cross-tab coordination (Web Locks mutex + guards)', () => {
   it('a stale board cannot grade a NEW session that contains the same exercise id', () => {
     const { ex, state } = sessionLab();
     // the session was abandoned and a NEW one started elsewhere — same
-    // exercise, DIFFERENT session identity
-    const lab: MistakeLabState = { ...state, session: { ...state.session!, startedAt: NOW + 5000 } };
+    // exercise, DIFFERENT unique session identity
+    const lab: MistakeLabState = { ...state, session: { ...state.session!, id: 's2-new', startedAt: NOW + 5000 } };
     // the old board's completion carries the OLD session identity
-    const res = completeCurrent(lab, 'clean', NOW + 1, { startedAt: NOW, exercise: ex });
+    const res = completeCurrent(lab, 'clean', NOW + 1, { sessionId: 's1', exercise: ex });
     expect(res).toBe(lab); // refused by identity — object UNCHANGED
     expect(lab.session?.results).toEqual([]);
     expect(lab.exercises[0].attempts).toBe(0);
@@ -1520,14 +1527,14 @@ describe('REAL cross-tab coordination (Web Locks mutex + guards)', () => {
     const { ex, state } = sessionLab();
     // same id, but the verified answer changed (reconciliation reset it)
     const changed: MistakeLabState = { ...state, exercises: [{ ...ex, bestSan: 'Be2', fenBefore: '6k1/5ppp/8/8/8/8/8/4R2K w - - 0 1' }] };
-    const res = completeCurrent(changed, 'clean', NOW + 1, { startedAt: NOW, exercise: ex });
+    const res = completeCurrent(changed, 'clean', NOW + 1, { sessionId: 's1', exercise: ex });
     expect(res).toBe(changed); // content mismatch — refused
   });
 
   it('markFlags cannot leak a stale board\u2019s flags into a NEWER session', () => {
     const { ex, state } = sessionLab();
-    const lab: MistakeLabState = { ...state, session: { ...state.session!, startedAt: NOW + 5000 } };
-    const res = markFlags(lab, ex.id, { assisted: true }, { startedAt: NOW, exercise: ex });
+    const lab: MistakeLabState = { ...state, session: { ...state.session!, id: 's2-new', startedAt: NOW + 5000 } };
+    const res = markFlags(lab, ex.id, { assisted: true }, { sessionId: 's1', exercise: ex });
     expect(res.session?.flags[ex.id]).toBeUndefined(); // the newer session stays untouched
   });
 
@@ -1667,13 +1674,13 @@ describe('monotonic attempt flags (full identity guard)', () => {
   it('the FULL identity guard applies to flags: new session / non-current / changed content are refused', () => {
     const { ex, state } = sessionLab();
     // a NEWER session with the same exercise id
-    const newSession: MistakeLabState = { ...state, session: { ...state.session!, startedAt: NOW + 5000 } };
-    expect(markFlags(newSession, ex.id, { assisted: true }, { startedAt: NOW, exercise: ex })).toBe(newSession);
+    const newSession: MistakeLabState = { ...state, session: { ...state.session!, id: 's2-new', startedAt: NOW + 5000 } };
+    expect(markFlags(newSession, ex.id, { assisted: true }, { sessionId: 's1', exercise: ex })).toBe(newSession);
     // a non-current exercise (cursor advanced)
     const advanced: MistakeLabState = { ...state, session: { ...state.session!, index: 1 } };
-    expect(markFlags(advanced, ex.id, { assisted: true }, { startedAt: NOW, exercise: ex })).toBe(advanced);
+    expect(markFlags(advanced, ex.id, { assisted: true }, { sessionId: 's1', exercise: ex })).toBe(advanced);
     // changed content (same id, reconciled answer)
     const changed: MistakeLabState = { ...state, exercises: [{ ...ex, bestSan: 'Be2' }] };
-    expect(markFlags(changed, ex.id, { assisted: true }, { startedAt: NOW, exercise: ex })).toBe(changed);
+    expect(markFlags(changed, ex.id, { assisted: true }, { sessionId: 's1', exercise: ex })).toBe(changed);
   });
 });

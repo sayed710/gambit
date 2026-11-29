@@ -24,6 +24,7 @@ import {
   mutateLab,
   promotionPieceFor,
   startSession,
+  type CompletionGuard,
   type LabExercise,
   type LabOutcome,
   type MistakeLabState,
@@ -72,8 +73,8 @@ function LabRunner({
   const resolvedRef = useRef(false);
   // the session identity + exercise content this board was mounted FOR — a
   // new session (same exercise id) or reconciled content is NOT this board's
-  const mountedFor = useRef<{ startedAt: number; exercise: LabExercise }>({
-    startedAt: state.session?.startedAt ?? -1,
+  const mountedFor = useRef<CompletionGuard>({
+    sessionId: state.session?.id ?? '',
     exercise,
   });
 
@@ -209,7 +210,7 @@ function LabRunner({
             className="btn btn-ghost btn-sm"
             onClick={() => {
               // guarded: an OLDER tab's End cannot abandon a NEWER session
-              void mutate((lab) => abandonSession(lab, Date.now(), { startedAt: mountedFor.current.startedAt }));
+              void mutate((lab) => abandonSession(lab, Date.now(), { sessionId: mountedFor.current.sessionId }));
             }}
           >
             End session
@@ -428,7 +429,7 @@ export default function MistakeLab() {
             Session · exercise {session.index + 1} of {session.queue.length} · {cleanCount} clean so far
           </p>
           <LabRunner
-            key={`${exercise.id}:${state.session?.startedAt ?? 'x'}:${exercise.bestSan}:${exercise.fenBefore}`} // a NEW session, reconciled answer OR POSITION remounts the board (fresh identity + refs)
+            key={`${exercise.id}:${state.session?.id ?? 'x'}:${exercise.bestSan}:${exercise.fenBefore}`} // a NEW session, reconciled answer OR POSITION remounts the board (fresh identity + refs)
             exercise={exercise}
             state={state}
             mutate={mutate}
@@ -452,8 +453,8 @@ export default function MistakeLab() {
             className="btn btn-gold mt-2"
             onClick={() => {
               // guarded: a stale summary's Finish cannot clear a NEWER session
-              const startedAt = session?.startedAt;
-              void mutate((lab) => clearSession(lab, { startedAt: startedAt ?? -1 }));
+              const sessionId = session?.id;
+              void mutate((lab) => clearSession(lab, { sessionId: sessionId ?? '' }));
             }}
           >
             Finish

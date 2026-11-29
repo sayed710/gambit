@@ -56,6 +56,10 @@ export interface LabExercise {
 }
 
 export interface LabSession {
+  /** UNIQUE session identity (time+random at start; a deterministic
+      content fingerprint for legacy sessions) — the stale-action guards
+      compare THIS, never a millisecond timestamp */
+  id: string;
   /** exercise ids in this session's queue */
   queue: string[];
   index: number;
@@ -170,6 +174,10 @@ function normalizeState(raw: unknown): MistakeLabState {
     state.session && Array.isArray(state.session.queue)
       ? {
           ...state.session,
+          // identity: a persisted id survives verbatim; a LEGACY session
+          // (pre-id) gets a deterministic content fingerprint — stable
+          // across loads, so guards captured on one load still match
+          id: typeof state.session.id === 'string' && state.session.id.length > 0 ? state.session.id : sessionId(sessionFingerprint(state.session)),
           results: Array.isArray(state.session.results) ? state.session.results : [],
           flags: state.session.flags && typeof state.session.flags === 'object' ? state.session.flags : {},
         }
@@ -854,6 +862,35 @@ export function applyOutcome(state: MistakeLabState, id: string, outcome: LabOut
 
 export const SESSION_SIZE = 10;
 
+/** UNIQUE session identity: time+random at creation (the repo's id
+    convention — never a module counter). For LEGACY sessions persisted
+    without an id, a deterministic FINGERPRINT of the full persisted
+    content is derived instead: stable across loads (a guard captured on
+    one load matches the next), and distinct sessions with coinciding
+    start timestamps still get distinct identities unless their ENTIRE
+    persisted content is identical (behaviorally the same session). */
+function sessionId(seed?: string): string {
+  if (seed !== undefined) return `sess-${seed}`;
+  return `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** FNV-1a 32-bit over the session's full persisted content. */
+function sessionFingerprint(session: {
+  queue: unknown;
+  index: unknown;
+  startedAt: unknown;
+  results: unknown;
+  flags: unknown;
+}): string {
+  let h = 0x811c9dc5;
+  const text = JSON.stringify([session.queue, session.index, session.startedAt, session.results, session.flags]);
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = (h + ((h << 1) >>> 0) + ((h << 4) >>> 0) + ((h << 7) >>> 0) + ((h << 8) >>> 0) + ((h << 24) >>> 0)) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
 export function dueExercises(state: MistakeLabState, now: number): LabExercise[] {
   return state.exercises.filter((x) => isDue(x, now)).sort((a, b) => a.sr.due - b.sr.due);
 }
@@ -867,7 +904,7 @@ export function startSession(state: MistakeLabState, now: number): MistakeLabSta
     .slice(0, SESSION_SIZE)
     .map((x) => x.id);
   if (queue.length === 0) return state;
-  return { ...state, session: { queue, index: 0, startedAt: now, results: [], flags: {} } };
+  return { ...state, session: { id: sessionId(), queue, index: 0, startedAt: now, results: [], flags: {} } };
 }
 
 /** Identity guard for a completion/attempt: the board must be acting on
@@ -878,15 +915,15 @@ export function startSession(state: MistakeLabState, now: number): MistakeLabSta
     different decision). A stale board matches none of it and grades
     nothing. */
 export interface CompletionGuard {
-  /** the session this board was mounted for */
-  startedAt: number;
+  /** the UNIQUE id of the session this board was mounted for */
+  sessionId: string;
   /** the exercise as this board knows it */
   exercise: LabExercise;
 }
 
 function guardAccepts(state: MistakeLabState, guard: CompletionGuard): boolean {
   const session = state.session;
-  if (!session || session.startedAt !== guard.startedAt) return false; // no session, or a DIFFERENT session
+  if (!session || session.id !== guard.sessionId) return false; // no session, or a DIFFERENT session
   if (session.queue[session.index] !== guard.exercise.id) return false; // not the current exercise anymore
   const live = state.exercises.find((x) => x.id === guard.exercise.id);
   if (!live) return false; // the exercise left the lab
@@ -971,13 +1008,13 @@ function lapse(state: MistakeLabState, id: string, now: number): MistakeLabState
   };
 }
 
-export function abandonSession(state: MistakeLabState, now: number, guard?: { startedAt: number }): MistakeLabState {
+export function abandonSession(state: MistakeLabState, now: number, guard?: { sessionId: string }): MistakeLabState {
   // an abandoned session lapses every UNRESOLVED exercise in its queue —
   // honest: they were due and were not answered. With a guard, an OLDER
   // tab's End-session cannot abandon a NEWER session started elsewhere.
   const session = state.session;
   if (!session) return state;
-  if (guard && session.startedAt !== guard.startedAt) return state;
+  if (guard && session.id !== guard.sessionId) return state;
   let next = state;
   for (let i = session.index; i < session.queue.length; i++) {
     next = lapse(next, session.queue[i], now);
@@ -987,10 +1024,10 @@ export function abandonSession(state: MistakeLabState, now: number, guard?: { st
 
 /** Clear a COMPLETED session (the summary's Finish). With a guard, a stale
     tab's Finish cannot clear a NEWER session started elsewhere. */
-export function clearSession(state: MistakeLabState, guard?: { startedAt: number }): MistakeLabState {
+export function clearSession(state: MistakeLabState, guard?: { sessionId: string }): MistakeLabState {
   const session = state.session;
   if (!session) return state;
-  if (guard && session.startedAt !== guard.startedAt) return state;
+  if (guard && session.id !== guard.sessionId) return state;
   return { ...state, session: null };
 }
 
