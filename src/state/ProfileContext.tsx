@@ -4,7 +4,7 @@ import type { GameRecord } from '../lib/types';
 import { loadJSON } from '../lib/storage';
 import { checkedSetJSON } from '../lib/persist';
 import { clearPersistStatus, pruneUnsavedGames, reportPersistFailure, removeUnsavedGame } from '../lib/persistStatus';
-import { loadLab, mutateLab, purgeGames } from '../lib/mistakeLab';
+import { loadLab, mutateLab, purgeGames, webLocksAvailable } from '../lib/mistakeLab';
 
 interface PuzzleStats {
   rating: number;
@@ -74,10 +74,13 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
       prevDurableGameIds.current = durableIds;
       if (prev) {
         const removed = [...prev].filter((id) => !durableIds.has(id));
-        // a read-only pre-check (safe — no coordination needed to READ): a
-        // deletion with no lab drills never takes the lock, so unsupported
-        // browsers never see a pointless not-applied banner
-        if (removed.length > 0 && loadLab().exercises.some((x) => removed.includes(x.gameId))) {
+        // With locks available the locked purge is QUEUED even when a
+        // read-only look finds no drills: a concurrent backup restore can
+        // write drills AFTER that look, and the locked body re-checks both
+        // the live durable profile and the (then-current) lab. The read-only
+        // check remains ONLY for the unsupported-browser path, where a
+        // restore cannot acquire the lab lock either.
+        if (removed.length > 0 && (webLocksAvailable() || loadLab().exercises.some((x) => removed.includes(x.gameId)))) {
           void mutateLab((lab) => {
             // RE-CHECK inside the lock against the CURRENT durable profile:
             // a queued purge must not run after the game was re-imported or

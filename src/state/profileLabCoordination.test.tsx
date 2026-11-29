@@ -189,6 +189,93 @@ it('deleting a game with NO lab drills never reports a lock failure (read-only p
     expect((durable.games ?? []).some((g: { id: string }) => g.id === 'g1')).toBe(false); // the deletion stands
   });
 
+
+  it('a QUEUED locked purge re-checks and removes drills a concurrent restore wrote meanwhile', async () => {
+    // the reviewer's exact interleaving, with the real mutex: the deletion's
+    // purge QUEUES on the lock; a concurrent restore then writes drills for
+    // the durably-deleted game; when the purge's locked body finally runs it
+    // must re-check the durable profile and remove them
+    const held = new Set<string>();
+    const queues = new Map<string, (() => void)[]>();
+    const drain = (name: string) => {
+      const q = queues.get(name);
+      if (q && q.length > 0) q.shift()!();
+      else held.delete(name);
+    };
+    (navigator as unknown as { locks: unknown }).locks = {
+      request: (name: string, cb: () => Promise<unknown>) =>
+        new Promise((resolve, reject) => {
+          const start = () => {
+            held.add(name);
+            Promise.resolve().then(cb).then(resolve, reject).finally(() => drain(name));
+          };
+          if (held.has(name)) queues.set(name, [...(queues.get(name) ?? []), start]);
+          else start();
+        }),
+    };
+    try {
+      // the lab currently holds NOTHING of g1's (the pre-check would see empty)
+      localStorage.removeItem('gambit.mistakeLab.v1');
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const holder = (navigator as unknown as { locks: { request: (n: string, cb: () => Promise<unknown>) => Promise<unknown> } }).locks.request(
+        'gambit.mistakeLab.v1',
+        async () => {
+          await gate;
+        },
+      );
+      render(
+        <ProfileProvider>
+          <Probe />
+        </ProfileProvider>,
+      );
+      deleteProbe!('g1'); // the purge queues BEHIND the held lock
+      // the concurrent restore writes drills for the durably-deleted game
+      await new Promise((r) => setTimeout(r, 30));
+      localStorage.setItem(
+        'gambit.mistakeLab.v1',
+        JSON.stringify({
+          version: 1,
+          gen: 9,
+          exercises: [
+            {
+              id: 'g1:2',
+              gameId: 'g1',
+              opponent: 'Engine',
+              playedAt: 1,
+              ply: 2,
+              fenBefore: 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2',
+              side: 'w',
+              playedSan: 'Qh5',
+              bestSan: 'Nf3',
+              classification: 'blunder',
+              cpl: 320,
+              createdAt: 1,
+              attempts: 2,
+              solved: 1,
+              lastPracticed: null,
+              sr: { due: 5, interval: 3, reps: 2, ease: 2.6, lapses: 0, lastResult: 'good' },
+            },
+          ],
+          session: null,
+          lastHarvestAt: 2,
+        }),
+      );
+      release();
+      await holder;
+      // the locked purge ran AFTER the restore's write: g1 is durably
+      // deleted (the restore's profile section lacks it too) — drills leave
+      await waitFor(() => {
+        const lab = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+        expect((lab.exercises ?? []).some((x: { gameId: string }) => x.gameId === 'g1')).toBe(false);
+      });
+    } finally {
+      delete (navigator as unknown as { locks?: unknown }).locks;
+    }
+  });
+
   it('a game whose deletion write FAILED keeps its drills (the durable list is not authoritative then)', async () => {
     render(
       <ProfileProvider>
