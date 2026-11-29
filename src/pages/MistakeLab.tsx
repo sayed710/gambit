@@ -121,7 +121,11 @@ function LabRunner({
         }
         resolvedRef.current = false; // this attempt did NOT commit — allow another
         if (!res.ok) {
-          setFeedback('Could not save this result — storage rejected the write. The storage banner has details; try again.');
+          setFeedback(
+            res.reason === 'lock-unavailable'
+              ? 'This result was NOT saved — safe concurrent editing is unavailable in this browser, and your data is unchanged. Use a current browser to practice.'
+              : 'Could not save this result — storage rejected the write. The storage banner has details; try again.',
+          );
         } else {
           // committed===false: a no-op — the durable session moved on (or the
           // exercise changed) while this board was open; the page state was

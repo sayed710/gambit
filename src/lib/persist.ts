@@ -11,7 +11,7 @@
    the strongest guarantee the storage backend provides.
    ============================================================ */
 
-export type PersistFailureKind = 'quota' | 'unavailable' | 'mismatch' | 'serialize';
+export type PersistFailureKind = 'quota' | 'unavailable' | 'mismatch' | 'serialize' | 'lock';
 
 export interface PersistOk {
   ok: true;

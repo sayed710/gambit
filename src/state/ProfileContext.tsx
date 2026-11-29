@@ -4,7 +4,7 @@ import type { GameRecord } from '../lib/types';
 import { loadJSON } from '../lib/storage';
 import { checkedSetJSON } from '../lib/persist';
 import { clearPersistStatus, pruneUnsavedGames, reportPersistFailure, removeUnsavedGame } from '../lib/persistStatus';
-import { mutateLab, purgeGames } from '../lib/mistakeLab';
+import { loadLab, mutateLab, purgeGames } from '../lib/mistakeLab';
 
 interface PuzzleStats {
   rating: number;
@@ -74,7 +74,10 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
       prevDurableGameIds.current = durableIds;
       if (prev) {
         const removed = [...prev].filter((id) => !durableIds.has(id));
-        if (removed.length > 0) {
+        // a read-only pre-check (safe — no coordination needed to READ): a
+        // deletion with no lab drills never takes the lock, so unsupported
+        // browsers never see a pointless not-applied banner
+        if (removed.length > 0 && loadLab().exercises.some((x) => removed.includes(x.gameId))) {
           void mutateLab((lab) => {
             // RE-CHECK inside the lock against the CURRENT durable profile:
             // a queued purge must not run after the game was re-imported or

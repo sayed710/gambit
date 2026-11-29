@@ -1578,7 +1578,7 @@ describe('FAIL-CLOSED lock policy (no unsafe unlocked mutations)', () => {
     // ACTIONABLE user-visible error through the persist banner
     const failures = getFailures().filter((f) => f.key === 'gambit.mistakeLab.v1');
     expect(failures.length).toBeGreaterThan(0);
-    expect(failures[0].kind).toBe('unavailable');
+    expect(failures[0].kind).toBe('lock'); // its OWN truthful kind — not a fake storage failure
     expect(failures[0].detail).toContain('NOT saved');
     // read-only paths stay practical: loading and EXPORT work without locks
     expect(loadLab()).toBeTruthy();

@@ -2,6 +2,7 @@ import { cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ProfileProvider, useProfile } from './ProfileContext';
 import { loadLab, saveLab } from '../lib/mistakeLab';
+import { getFailures } from '../lib/persistStatus';
 import { installFakeLocks, uninstallFakeLocks } from '../test-support/webLocks';
 
 /* The DELETION COORDINATION contract: the lab purge of a deleted game's
@@ -170,6 +171,22 @@ it('a queued purge does NOT delete drills of a game RE-IMPORTED while it waited 
     } finally {
       delete (navigator as unknown as { locks?: unknown }).locks;
     }
+  });
+
+it('deleting a game with NO lab drills never reports a lock failure (read-only pre-check)', async () => {
+    uninstallFakeLocks(); // an unsupported browser
+    localStorage.removeItem('gambit.mistakeLab.v1'); // the lab holds nothing of g1's
+    render(
+      <ProfileProvider>
+        <Probe />
+      </ProfileProvider>,
+    );
+    deleteProbe!('g1');
+    await new Promise((r) => setTimeout(r, 80));
+    const failures = getFailures().filter((f) => f.key === 'gambit.mistakeLab.v1');
+    expect(failures).toHaveLength(0); // no pointless not-applied warning
+    const durable = JSON.parse(localStorage.getItem('gambit.profile') ?? '{}');
+    expect((durable.games ?? []).some((g: { id: string }) => g.id === 'g1')).toBe(false); // the deletion stands
   });
 
   it('a game whose deletion write FAILED keeps its drills (the durable list is not authoritative then)', async () => {

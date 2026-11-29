@@ -293,7 +293,7 @@ export async function saveLab(state: MistakeLabState): Promise<{ ok: boolean; st
     return await withLabLock(() => saveLabUnlocked(state));
   } catch (e) {
     if (e instanceof LabLockUnavailableError) {
-      reportPersistFailure('unavailable', `gambit.${MISTAKE_LAB_KEY}`, 'mistake lab', e.message);
+      reportPersistFailure('lock', `gambit.${MISTAKE_LAB_KEY}`, 'mistake lab', e.message);
       return { ok: false, state: loadLab() };
     }
     throw e;
@@ -340,7 +340,7 @@ export async function mutateLab(operation: (state: MistakeLabState) => MistakeLa
     });
   } catch (e) {
     if (e instanceof LabLockUnavailableError) {
-      reportPersistFailure('unavailable', `gambit.${MISTAKE_LAB_KEY}`, 'mistake lab', e.message);
+      reportPersistFailure('lock', `gambit.${MISTAKE_LAB_KEY}`, 'mistake lab', e.message);
       return { ok: false, committed: false, state: loadLab(), reason: 'lock-unavailable' };
     }
     throw e;
