@@ -10,6 +10,7 @@ import { useProfile } from '../state/ProfileContext';
 import { playSound } from '../lib/sound';
 import {
   abandonSession,
+  clearSession,
   completeCurrent,
   currentExercise,
   dueExercises,
@@ -207,7 +208,8 @@ function LabRunner({
           <button
             className="btn btn-ghost btn-sm"
             onClick={() => {
-              mutate((lab) => abandonSession(lab, Date.now()));
+              // guarded: an OLDER tab's End cannot abandon a NEWER session
+              void mutate((lab) => abandonSession(lab, Date.now(), { startedAt: mountedFor.current.startedAt }));
             }}
           >
             End session
@@ -426,7 +428,7 @@ export default function MistakeLab() {
             Session · exercise {session.index + 1} of {session.queue.length} · {cleanCount} clean so far
           </p>
           <LabRunner
-            key={`${exercise.id}:${state.session?.startedAt ?? 'x'}:${exercise.bestSan}`} // a NEW session or reconciled content remounts the board (fresh identity + refs)
+            key={`${exercise.id}:${state.session?.startedAt ?? 'x'}:${exercise.bestSan}:${exercise.fenBefore}`} // a NEW session, reconciled answer OR POSITION remounts the board (fresh identity + refs)
             exercise={exercise}
             state={state}
             mutate={mutate}
@@ -446,7 +448,14 @@ export default function MistakeLab() {
               <OutcomeChip key={`${r.id}-${i}`} outcome={r.outcome} />
             ))}
           </div>
-          <button className="btn btn-gold mt-2" onClick={() => mutate((lab) => ({ ...lab, session: null }))}>
+          <button
+            className="btn btn-gold mt-2"
+            onClick={() => {
+              // guarded: a stale summary's Finish cannot clear a NEWER session
+              const startedAt = session?.startedAt;
+              void mutate((lab) => clearSession(lab, { startedAt: startedAt ?? -1 }));
+            }}
+          >
             Finish
           </button>
         </div>

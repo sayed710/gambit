@@ -6,6 +6,7 @@ import type { SrRecord } from './trainingStore';
 import {
   abandonSession, withLabLock,
   applyOutcome,
+  clearSession,
   completeCurrent,
   currentExercise,
   dueExercises,
@@ -1425,6 +1426,40 @@ describe('cross-tab runner safety (guarded completion)', () => {
       return completeCurrent(lab, outcome, NOW + 1);
     });
     expect(outcome).toBe('after-wrong');
+  });
+});
+
+
+describe('session-identity guards on Start / End / Finish', () => {
+  it('a stale START never replaces a session another tab began', () => {
+    const { state } = sessionLab(); // a live session (startedAt NOW)
+    const started = startSession(state, NOW + 5000);
+    expect(started).toBe(state); // refused by identity — the newer session stands untouched
+    expect(started.session?.startedAt).toBe(NOW);
+    expect(started.session?.queue).toEqual(['g1:2']);
+  });
+
+  it('a stale END cannot abandon a NEWER session (same or different exercises)', () => {
+    const { state } = sessionLab();
+    const newer: MistakeLabState = { ...state, session: { ...state.session!, startedAt: NOW + 5000 } };
+    const res = abandonSession(newer, NOW + 1, { startedAt: NOW }); // the old board's identity
+    expect(res).toBe(newer); // UNCHANGED — the newer session was not abandoned
+    expect(newer.session?.startedAt).toBe(NOW + 5000);
+  });
+
+  it('a stale FINISH cannot clear a NEWER session', () => {
+    const { state } = sessionLab();
+    const newer: MistakeLabState = { ...state, session: { ...state.session!, startedAt: NOW + 5000, results: [{ id: 'g1:2', outcome: 'clean' }] } };
+    const res = clearSession(newer, { startedAt: NOW }); // the old summary's identity
+    expect(res).toBe(newer); // the newer session SURVIVES
+    expect(res.session?.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]);
+  });
+
+  it('a matching-identity Finish still clears, and a Start still works when no session exists', () => {
+    const { state } = sessionLab();
+    expect(clearSession(state, { startedAt: NOW }).session).toBeNull(); // the owner's own Finish
+    const fresh = startSession({ ...state, session: null }, NOW + 1);
+    expect(fresh.session?.startedAt).toBe(NOW + 1); // a genuine start works
   });
 });
 

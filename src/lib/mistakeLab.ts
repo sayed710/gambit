@@ -859,6 +859,10 @@ export function dueExercises(state: MistakeLabState, now: number): LabExercise[]
 }
 
 export function startSession(state: MistakeLabState, now: number): MistakeLabState {
+  // STALE-START guard: a session already exists (possibly just started in
+  // another tab) — starting must never REPLACE it; the caller re-renders
+  // from the durable truth instead
+  if (state.session) return state;
   const queue = dueExercises(state, now)
     .slice(0, SESSION_SIZE)
     .map((x) => x.id);
@@ -967,16 +971,27 @@ function lapse(state: MistakeLabState, id: string, now: number): MistakeLabState
   };
 }
 
-export function abandonSession(state: MistakeLabState, now: number): MistakeLabState {
+export function abandonSession(state: MistakeLabState, now: number, guard?: { startedAt: number }): MistakeLabState {
   // an abandoned session lapses every UNRESOLVED exercise in its queue —
-  // honest: they were due and were not answered
+  // honest: they were due and were not answered. With a guard, an OLDER
+  // tab's End-session cannot abandon a NEWER session started elsewhere.
   const session = state.session;
   if (!session) return state;
+  if (guard && session.startedAt !== guard.startedAt) return state;
   let next = state;
   for (let i = session.index; i < session.queue.length; i++) {
     next = lapse(next, session.queue[i], now);
   }
   return { ...next, session: null };
+}
+
+/** Clear a COMPLETED session (the summary's Finish). With a guard, a stale
+    tab's Finish cannot clear a NEWER session started elsewhere. */
+export function clearSession(state: MistakeLabState, guard?: { startedAt: number }): MistakeLabState {
+  const session = state.session;
+  if (!session) return state;
+  if (guard && session.startedAt !== guard.startedAt) return state;
+  return { ...state, session: null };
 }
 
 export interface LabStats {

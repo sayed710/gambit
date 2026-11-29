@@ -509,6 +509,87 @@ describe('MistakeLab page', () => {
     expect(screen.queryByText('Resolved')).toBeNull(); // no solve was recorded against stale content
   });
 
+
+  it('REGRESSION: a stale START cannot replace a session another tab just began', async () => {
+    const exercise = labExerciseFixture();
+    // this tab's view: NO session yet
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify({ version: 1, exercises: [exercise], session: null, lastHarvestAt: 1 }));
+    harness();
+    // another tab STARTS a session (durable) without this tab having refreshed
+    const disk = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1')!);
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({ ...disk, gen: disk.gen + 1, session: { queue: ['g1:2'], index: 0, startedAt: 777_777, results: [], flags: {} } }),
+    );
+    // the stale tab presses ITS Start button
+    fireEvent.click(screen.getByRole('button', { name: /Start session/ }));
+    // the other tab's session SURVIVES untouched (same identity, nothing replaced)
+    await waitFor(() => {
+      const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+      expect(stored.session?.startedAt).toBe(777_777); // the NEWER session stands
+      expect(stored.session?.results).toEqual([]);
+    });
+    // and this tab's view refreshed INTO that live session
+    await waitFor(() => expect(screen.getByText(/you played/)).toBeTruthy());
+  });
+
+  it('REGRESSION: a stale FINISH cannot clear a NEWER session (cross-tab)', async () => {
+    const exercise = labExerciseFixture();
+    const seed = {
+      version: 1,
+      exercises: [exercise, { ...exercise, id: 'g1:9', ply: 9 }],
+      session: { queue: ['g1:2', 'g1:9'], index: 2, startedAt: 1, results: [{ id: 'g1:2', outcome: 'clean' }, { id: 'g1:9', outcome: 'assisted' }], flags: {} },
+      lastHarvestAt: 1,
+    };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(seed));
+    harness();
+    expect(screen.getByText('Session complete')).toBeTruthy(); // the stale summary view
+    // another tab ABANDONS this completed session and starts a NEW one
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({ ...seed, session: { queue: ['g1:2'], index: 0, startedAt: 888_888, results: [], flags: {} } }),
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: 'gambit.mistakeLab.v1', storageArea: localStorage }));
+    await new Promise((r) => setTimeout(r, 50)); // the page refreshes into the newer session's runner
+    // the stale summary's Finish is GONE (the view refreshed) — but even a
+    // click racing the refresh cannot clear the newer session (guard in lock)
+    const finishButton = screen.queryByRole('button', { name: 'Finish' });
+    if (finishButton) fireEvent.click(finishButton);
+    await new Promise((r) => setTimeout(r, 40));
+    const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+    expect(stored.session?.startedAt).toBe(888_888); // the NEWER session SURVIVES
+    expect(stored.session?.queue).toEqual(['g1:2']);
+  });
+
+  it('REGRESSION: a changed FEN with the SAME canonical answer remounts the board and grades on the new position', async () => {
+    const exercise = labExerciseFixture(); // fenBefore = after e4 e5, best Nf3
+    const seed = {
+      version: 1,
+      exercises: [exercise],
+      session: { queue: ['g1:2'], index: 0, startedAt: 1, results: [], flags: {} },
+      lastHarvestAt: 1,
+    };
+    localStorage.setItem('gambit.mistakeLab.v1', JSON.stringify(seed));
+    harness();
+    // reconciliation changed the POSITION (standard start) while the verified
+    // answer stayed canonically Nf3 — same id, same session, same bestSan
+    localStorage.setItem(
+      'gambit.mistakeLab.v1',
+      JSON.stringify({
+        ...seed,
+        exercises: [{ ...exercise, fenBefore: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1' }],
+      }),
+    );
+    window.dispatchEvent(new StorageEvent('storage', { key: 'gambit.mistakeLab.v1', storageArea: localStorage }));
+    await new Promise((r) => setTimeout(r, 50)); // the remount (fenBefore is part of the identity)
+    // solving on the NEW position works — the fresh identity accepted it
+    fireEvent.click(document.querySelector('[data-square="g1"]') as HTMLElement);
+    fireEvent.click(document.querySelector('[data-square="f3"]') as HTMLElement);
+    await waitFor(() => expect(screen.getByText('Resolved')).toBeTruthy());
+    const stored = JSON.parse(localStorage.getItem('gambit.mistakeLab.v1') ?? '{}');
+    expect(stored.session.results).toEqual([{ id: 'g1:2', outcome: 'clean' }]);
+  });
+
   it('a verified UNDERPROMOTION answer is playable (the piece follows the answer)', async () => {
     seedProfile();
     // a real promotion position: white pawn g7, kings apart; g8=N is legal
